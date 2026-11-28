@@ -11,6 +11,11 @@ import numpy as np
 import pytest
 
 pytest.importorskip("mujoco")
+# WHY skip, not fail: CI installs the released robot-msgs (--no-sources), which predates the 2026-11-27/28 stack
+# (ControllerManager, HardwareInterface, JointTable); the local editable robot_msgs main has it.
+_control = pytest.importorskip("robot_msgs.control")
+if not all(hasattr(_control, n) for n in ("ControllerManager", "HardwareInterface", "JointTable")):
+    pytest.skip("the installed robot-msgs predates ControllerManager/HardwareInterface", allow_module_level=True)
 
 from robot_controllers.bench.stack_replay import TABLE, replay, trajectory_from_samples  # noqa: E402
 
