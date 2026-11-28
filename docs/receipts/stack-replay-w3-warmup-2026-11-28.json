@@ -1,0 +1,112 @@
+{
+ "ticket": "W3-HWI-28",
+ "date": "2026-11-28",
+ "what": "device-free replay of the W3 warm-up ramp (bam_fb_v2, rack job 1127-093747-dc87, never run on the arm) through JointCommandController -follow via jtc-> ControllerManager -> JointTrajectoryController -> HardwareInterface(JointTable twin#11..16) -> FivebarPlant twin",
+ "command": "env -u VIRTUAL_ENV uv run --frozen --extra bench python -m robot_controllers.bench.stack_replay /home/bam/arm_motion_bench/outputs/bam_fb/real/warmup_ramp_1126/bundle warmup_tf1.0",
+ "bundle_samples_sha256": "11c92216e0f4c5288c9f5356bbe0abaf70f7c4f150e1c101de149e9f0ce17695",
+ "rungs": {
+  "warmup_tf1.0": {
+   "task": "warmup_tf1.0",
+   "feedforward": "rigid_body",
+   "result": "done",
+   "reason": "finished all 2 primitives",
+   "seconds": 24.68,
+   "ticks": 2469,
+   "owners_during_follow": [
+    "jtc"
+   ],
+   "servo_keys": [
+    "twin#11",
+    "twin#12",
+    "twin#13",
+    "twin#14",
+    "twin#15",
+    "twin#16"
+   ],
+   "joints": [
+    "j1",
+    "j2",
+    "c1",
+    "w1",
+    "w2",
+    "w3"
+   ],
+   "tracking_rms_deg": [
+    0.107,
+    0.496,
+    0.543,
+    0.226,
+    0.274,
+    0.301
+   ],
+   "tracking_max_deg": [
+    0.162,
+    0.817,
+    0.827,
+    0.402,
+    0.429,
+    0.419
+   ],
+   "final_error_deg": [
+    0.088,
+    0.518,
+    0.434,
+    0.042,
+    -0.073,
+    -0.068
+   ]
+  },
+  "warmup_tf0.8": {
+   "task": "warmup_tf0.8",
+   "feedforward": "rigid_body",
+   "result": "done",
+   "reason": "finished all 2 primitives",
+   "seconds": 30.07,
+   "ticks": 3008,
+   "owners_during_follow": [
+    "jtc"
+   ],
+   "servo_keys": [
+    "twin#11",
+    "twin#12",
+    "twin#13",
+    "twin#14",
+    "twin#15",
+    "twin#16"
+   ],
+   "joints": [
+    "j1",
+    "j2",
+    "c1",
+    "w1",
+    "w2",
+    "w3"
+   ],
+   "tracking_rms_deg": [
+    0.103,
+    0.499,
+    0.528,
+    0.19,
+    0.234,
+    0.256
+   ],
+   "tracking_max_deg": [
+    0.147,
+    0.762,
+    0.787,
+    0.328,
+    0.357,
+    0.35
+   ],
+   "final_error_deg": [
+    0.088,
+    0.533,
+    0.441,
+    0.046,
+    -0.075,
+    -0.07
+   ]
+  }
+ },
+ "oracle_note": "arm_motion_bench's own twin trace for warmup_tf0.8 (a different twin: bam_arm_fb_sim) tracks at rms 1.24/1.11/1.27 deg on j1/j2/c1, max 3.36 deg; this FivebarPlant twin is tighter (rms <= 0.53 deg). Neither is the real arm."
+}
