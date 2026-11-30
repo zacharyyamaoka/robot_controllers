@@ -157,21 +157,24 @@ def shell(
             f'<h2 class="toc-h">On this page</h2><ul>{items}</ul></div></aside>'
         )
     layout = "docs" if sidebar else "wide"
+    # WHY no data-theme on <html> (Zach, 2026-11-30: viewers follow light/dark): the page used to ship pinned dark, so a
+    # light OS still got a dark page. The head script now takes the saved toggle, else the OS scheme (and follows it
+    # live); site.css stays robotmsgs.com's, keyed on data-theme. A host that writes data-theme itself still wins.
     return f"""<!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{esc(title)}</title>
 <meta name="description" content="{esc(description)}">
-<meta name="color-scheme" content="dark light">{f'<meta name="robots" content="{robots}">' if robots else ""}
+<meta name="color-scheme" content="light dark">{f'<meta name="robots" content="{robots}">' if robots else ""}
 <meta property="og:title" content="{esc(title)}">
 <meta property="og:description" content="{esc(description)}">
 <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap">
-<script>try{{var t=localStorage.getItem("theme");if(t==="light"||t==="dark")document.documentElement.dataset.theme=t}}catch(e){{}}</script>
+<script>(function(){{var r=document.documentElement;if(r.dataset.theme)return;function saved(){{try{{var t=localStorage.getItem("theme");return t==="light"||t==="dark"?t:null}}catch(e){{return null}}}}var m=window.matchMedia?matchMedia("(prefers-color-scheme: dark)"):null;function f(){{r.dataset.theme=saved()||(m&&m.matches?"dark":"light")}}f();if(m&&m.addEventListener)m.addEventListener("change",f)}})()</script>
 <link rel="stylesheet" href="/assets/site.css?v={asset_version}">
 <link rel="stylesheet" href="/assets/rc.css?v={asset_version}">
 </head>

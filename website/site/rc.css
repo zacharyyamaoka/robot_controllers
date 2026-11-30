@@ -1,6 +1,10 @@
 /* robot_controllers: domain components on top of robotmsgs.com's chrome (site.css stays byte-identical). */
 :root { --pass: #15803d; --pass-bg: rgba(21, 128, 61, 0.09); --fail: #b91c1c; --fail-bg: rgba(185, 28, 28, 0.07); --warn-bg: rgba(234, 179, 8, 0.12); }
 :root[data-theme="dark"] { --pass: #4ade80; --pass-bg: rgba(74, 222, 128, 0.09); --fail: #f87171; --fail-bg: rgba(248, 113, 113, 0.08); --warn-bg: rgba(234, 179, 8, 0.1); }
+/* WHY: robotmsgs.com's light --faint (#a1a1aa) reads 2.3-2.6:1 on white ("planned", "not run", "—"); the pages only ever
+   showed it dark until they followed the OS scheme (2026-11-30). #85858e keeps it a step under --muted and clears 3:1 on
+   every light surface here. Overridden here, not in site.css, so the shared chrome stays byte-identical. */
+:root:not([data-theme="dark"]) { --faint: #85858e; }
 
 .prose.wide-prose { max-width: 1000px; }
 .nowrap { white-space: nowrap; }
