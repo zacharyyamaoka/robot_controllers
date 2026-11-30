@@ -1,0 +1,9 @@
+# Where this package lives in a bam_ws workspace: bam_ws/src/<category>/<name>.
+# Read by ~/bam_ws/tools/workspace/ws.py, which moves the folder to match.
+#   core        - a stable sub-assembly other packages build on
+#   deployments - one package per deployment (a customer cell, a rig)
+#   dev         - everything else (also the default when this file is missing)
+#   external    - third-party code
+# WHY here and not in a central list: each package describes itself; the workspace only
+# aggregates (Zach, 2026-11-24 and 2026-11-29).
+category = "core"
