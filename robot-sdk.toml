@@ -52,3 +52,32 @@ symbols = [
   "robot_controllers.controllers.layout.LayoutController.replace_input",
   "robot_controllers.controllers.joint_trajectory.JointTrajectoryController",
 ]
+
+# Where this package's black boxes sit in a robot (the Black boxes page on robotsdk.dev). `place` is one of robot_sdk's
+# places (tools/sdk_graph/places.py there); `symbol` is the public module, class or function that is the box.
+# Checked against the code by the same `python -m tools.sdk_graph check`.
+
+[[boxes]]
+place = "mind.controllers"
+name = "Joint trajectory controller"
+symbol = "robot_controllers.controllers.joint_trajectory.JointTrajectoryController"
+
+[[boxes]]
+place = "mind.controllers"
+name = "Joint trajectory controller, C++"
+symbol = "robot_controllers.controllers.joint_trajectory_cpp.JointTrajectoryControllerCpp"
+
+[[boxes]]
+place = "mind.controllers"
+name = "Tape feeder (one trajectory sample per tick)"
+symbol = "robot_controllers.controllers.joint_trajectory.TapeFeeder"
+
+[[boxes]]
+place = "mind.controllers"
+name = "Layout controller (a feed-forward and a feedback model on one trajectory)"
+symbol = "robot_controllers.controllers.layout.LayoutController"
+
+[[boxes]]
+place = "mind.controllers"
+name = "Joint impedance controller"
+symbol = "robot_controllers.controllers.joint_impedance.JointImpedanceController"
