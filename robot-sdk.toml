@@ -53,6 +53,21 @@ symbols = [
   "robot_controllers.controllers.joint_trajectory.JointTrajectoryController",
 ]
 
+# Added 2026-11-30 from the scanner's own rows: public API the code has that this file did not declare yet.
+
+[[consumes]]
+type = "robot_msgs.control.JointTable"
+symbols = [
+  "robot_controllers.bench.stack_replay.PlantBackend",
+]
+
+[[produces]]
+type = "robot_msgs.trajectory.JointTrajectory"
+symbols = [
+  "robot_controllers.bench.stack_replay.load_bundle_task",
+  "robot_controllers.bench.stack_replay.trajectory_from_samples",
+]
+
 # Where this package's black boxes sit in a robot (the Black boxes page on robotsdk.dev). `place` is one of robot_sdk's
 # places (tools/sdk_graph/places.py there); `symbol` is the public module, class or function that is the box.
 # Checked against the code by the same `python -m tools.sdk_graph check`.
