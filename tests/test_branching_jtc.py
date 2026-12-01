@@ -8,7 +8,13 @@ import math
 import numpy as np
 import pytest
 from robot_msgs.sensor import JointState
-from robot_msgs.trajectory import JointTrajectory
+from robot_msgs.trajectory import (
+    ConditionalJointTrajectory,
+    JointTrajectory,
+    SignalCondition,
+    TrajectoryBranch,
+    TrajectoryTrigger,
+)
 
 from robot_controllers import BranchingJointTrajectoryController as RootExport
 from robot_controllers.controllers import (
@@ -472,3 +478,149 @@ def test_diagnostics_report_the_segment_and_the_pending_work():
     assert report["status"] == "running"
     assert report["pending_branches"] == 1
     assert report["clock_s"] == pytest.approx(0.02)
+
+
+# --- the robot_msgs message: ConditionalJointTrajectory (contract C6) ------------------------------------
+#
+# The backward-compatibility proof: the branching JTC running a ConditionalJointTrajectory commands, tick
+# for tick, what the PLAIN JointTrajectoryController commands running the plain trajectory that message
+# flattens to for the same branch outcome (`nominal()` when no condition holds).
+
+EMPTY_HAND = SignalCondition("gripper_width_m", "<", 0.004)
+JITTERED_DTS = [0.01, 0.013, 0.004, 0.03, 0.0, 0.01] * 60  # a stall, a zero dt, late ticks across decisions
+
+
+def regrasp_plan() -> ConditionalJointTrajectory:
+    """cruise, with an empty-hand regrasp decision at 1.0 s and a release trigger at 1.5 s."""
+    nominal = cruise()
+    start = nominal.joint_state_at(1.0)
+    regrasp = brake_from(float(start.position[0]), float(start.velocity[0]))
+    return ConditionalJointTrajectory(
+        trajectory=nominal,
+        triggers=(TrajectoryTrigger(1.5, "release"),),
+        branches=(
+            TrajectoryBranch("regrasp@bottom", 1.0, EMPTY_HAND, ConditionalJointTrajectory.plain(regrasp)),
+        ),
+    )
+
+
+def nested_plan() -> ConditionalJointTrajectory:
+    """regrasp_plan's regrasp carries its own clear_view trigger and a nested ready@top decision; a second
+    top-level decision regrasp@top (on another signal) sits at 1.5 s."""
+    plan = regrasp_plan()
+    regrasp = plan.branches[0].then.trajectory
+    inner_start = regrasp.joint_state_at(0.3)
+    ready = brake_from(float(inner_start.position[0]), float(inner_start.velocity[0]), 0.5)
+    regrasp_with_ready = ConditionalJointTrajectory(
+        trajectory=regrasp,
+        triggers=(TrajectoryTrigger(0.1, "clear_view", {"tag": "snapshot"}),),
+        branches=(TrajectoryBranch("ready@top", 0.3, EMPTY_HAND, ConditionalJointTrajectory.plain(ready)),),
+    )
+    top_start = plan.trajectory.joint_state_at(1.5)
+    top = brake_from(float(top_start.position[0]), float(top_start.velocity[0]), 0.4)
+    return plan.replace(
+        branches=(
+            plan.branches[0].replace(then=regrasp_with_ready),
+            TrajectoryBranch(
+                "regrasp@top",
+                1.5,
+                SignalCondition("vacuum_kpa", ">", 50.0),
+                ConditionalJointTrajectory.plain(top),
+            ),
+        )
+    )
+
+
+def assert_matches_the_plain_jtc(message, reference: JointTrajectory, signals_at, dts=JITTERED_DTS):
+    """Run `message` on the branching JTC and `reference` on the plain JTC; every command within 1e-9."""
+    branching = BranchingJointTrajectoryController()
+    branching.load(message)
+    plain = JointTrajectoryController(reference)
+    for tick, dt in enumerate(dts):
+        signals = signals_at(branching.time_s + dt)
+        ours, _ = branching.tick(measured(), dt, signals)
+        theirs, _ = plain.tick(measured(), dt)
+        np.testing.assert_allclose(ours.position, theirs.position, rtol=0, atol=1e-9, err_msg=f"tick {tick}")
+        np.testing.assert_allclose(ours.velocity, theirs.velocity, rtol=0, atol=1e-9, err_msg=f"tick {tick}")
+        assert branching.status == plain.status, f"tick {tick}"
+    assert branching.status == "done"
+    return branching
+
+
+def test_a_message_whose_condition_is_false_commands_what_the_plain_jtc_commands_for_the_nominal():
+    message = regrasp_plan()
+    controller = assert_matches_the_plain_jtc(
+        message, message.nominal(), lambda time_s: {"gripper_width_m": 0.02}
+    )
+    events = kinds(controller.drain_events())
+    assert ("branch_declined", "regrasp@bottom") in events and ("trigger", "release") in events
+
+
+def test_a_message_whose_condition_is_true_commands_what_the_plain_jtc_commands_for_its_flatten():
+    message = regrasp_plan()
+    controller = assert_matches_the_plain_jtc(
+        message, message.flatten(["regrasp@bottom"]), lambda time_s: {"gripper_width_m": 0.001}
+    )
+    events = kinds(controller.drain_events())
+    assert ("branch_taken", "regrasp@bottom") in events
+    assert ("trigger", "release") not in events  # the nominal's later trigger is dropped, as flatten drops it
+
+
+@pytest.mark.parametrize(
+    ("taken", "signals_at"),
+    [
+        ((), lambda time_s: {"gripper_width_m": 0.02, "vacuum_kpa": 10.0}),
+        (("regrasp@bottom", "ready@top"), lambda time_s: {"gripper_width_m": 0.001}),
+        # the hand closes on nothing at the bottom, then holds something by the nested decision
+        (("regrasp@bottom",), lambda time_s: {"gripper_width_m": 0.001 if time_s < 1.15 else 0.02}),
+        (("regrasp@top",), lambda time_s: {"gripper_width_m": 0.02, "vacuum_kpa": 80.0}),
+    ],
+    ids=["nothing", "regrasp-then-ready", "regrasp-only", "top-only"],
+)
+def test_every_branch_outcome_of_a_nested_message_matches_the_plain_jtc_on_its_flatten(taken, signals_at):
+    message = nested_plan()
+    controller = assert_matches_the_plain_jtc(message, message.flatten(taken), signals_at)
+    events = controller.drain_events()
+    assert [event.name for event in events if event.kind == "branch_taken"] == list(taken)
+    if "regrasp@bottom" in taken:
+        clear_view = [event for event in events if event.name == "clear_view"]
+        assert len(clear_view) == 1 and clear_view[0].payload["tag"] == "snapshot"
+
+
+def test_a_plain_message_runs_exactly_as_its_trajectory():
+    trajectory = cruise()
+    assert_matches_the_plain_jtc(ConditionalJointTrajectory.plain(trajectory), trajectory, lambda time_s: {})
+
+
+def test_replace_input_splice_and_arm_branch_take_the_message_types():
+    controller = BranchingJointTrajectoryController(cruise(start=1.0))
+    message = regrasp_plan()
+    controller.replace_input(message)
+    run(controller, 1)
+    assert controller.diagnostics()["pending_branches"] == 1
+    assert controller.diagnostics()["pending_triggers"] == 1
+
+    start = message.trajectory.joint_state_at(0.5)
+    stop = ConditionalJointTrajectory(
+        trajectory=brake_from(float(start.position[0]), float(start.velocity[0])),
+        triggers=(TrajectoryTrigger(0.0, "stopping"),),
+    )
+    controller.splice(stop, at_s=0.5, name="stop")
+    run(controller, 60, signals={"gripper_width_m": 0.02})
+    assert controller.active == "stop"
+    assert ("trigger", "stopping") in kinds(controller.drain_events())
+
+    controller = BranchingJointTrajectoryController(message.trajectory)
+    controller.arm_branch(message.branches[0])  # a TrajectoryBranch: its condition is the guard
+    run(controller, 110, signals={"gripper_width_m": 0.001})
+    assert controller.active == "regrasp@bottom"
+
+
+def test_a_message_branch_off_the_owner_state_is_refused_as_a_callable_one_is():
+    message = regrasp_plan()
+    off = message.branches[0].then.trajectory
+    shifted = ConditionalJointTrajectory.plain(off.replace(positions=off.positions + 0.1))
+    broken = message.replace(branches=(message.branches[0].replace(then=shifted),))
+    controller = BranchingJointTrajectoryController()
+    with pytest.raises(SpliceError, match="regrasp@bottom"):
+        controller.load(broken)

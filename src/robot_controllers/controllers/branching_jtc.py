@@ -20,6 +20,13 @@ Every switch carries the tick's overshoot: a tick that crosses `at_s` by 4 ms ru
 so the schedule never slips. A late tick that skips several events fires all of them in time order; at one
 instant the order is triggers, then branches, then the splice (WHY: what lies on the path the arm did travel
 happens before the path changes, and a splice at `at_s` keeps the owner's events at `at_s`, as C1 says).
+
+The plan as a message (contract C6): `load` / `splice` / `replace_input` also take a robot_msgs
+`ConditionalJointTrajectory`, and `arm_branch` a `TrajectoryBranch`; their `SignalCondition` becomes the
+guard (``condition.holds(signals)``). WHY the message is the main input and the callable `Branch` / `Trigger`
+the in-process escape hatch (Zach, Dec 1 2026): guards are data so the plan can cross a process boundary and
+run on a C++ JTC later, and the message always flattens to the plain trajectory the plain JTC runs, which is
+what the tests hold this controller to, tick for tick.
 """
 
 from __future__ import annotations
@@ -32,7 +39,13 @@ from typing import Any, Literal
 import numpy as np
 from robot_msgs.control import ServoCommand
 from robot_msgs.sensor import JointState
-from robot_msgs.trajectory import JointTrajectory
+from robot_msgs.trajectory import (
+    ConditionalJointTrajectory,
+    JointTrajectory,
+    SignalCondition,
+    TrajectoryBranch,
+    TrajectoryTrigger,
+)
 
 from robot_controllers.controllers._sampling import END_TOLERANCE_S, TrajectorySampler, check_dt
 from robot_controllers.controllers.joint_trajectory import JointTrajectoryConfig, _TrajectoryStreamer
@@ -94,6 +107,49 @@ class ControllerEvent:
     clock_s: float  # the owning segment's clock at the event: its at_s (the end, for done; 0, for load)
     segment: str  # active segment name after the event
     payload: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
+class SignalGuard:
+    """A `Guard` read from a message's `SignalCondition`: true when the condition holds on the signals (the
+    measured state is not consulted)."""
+
+    condition: SignalCondition
+
+    def __call__(self, state: JointState, signals: Mapping[str, float]) -> bool:
+        return self.condition.holds(signals)
+
+
+def trigger_from_message(trigger: TrajectoryTrigger) -> Trigger:
+    """The controller's `Trigger` for a robot_msgs `TrajectoryTrigger` (same at_s, name, payload)."""
+    return Trigger(at_s=trigger.at_s, name=trigger.name, payload=dict(trigger.payload))
+
+
+def branch_from_message(branch: TrajectoryBranch) -> Branch:
+    """The controller's `Branch` for a robot_msgs `TrajectoryBranch`, nested branches and triggers too."""
+    then = branch.then
+    return Branch(
+        name=branch.name,
+        at_s=branch.at_s,
+        guard=SignalGuard(branch.condition),
+        trajectory=then.trajectory,
+        triggers=tuple(trigger_from_message(trigger) for trigger in then.triggers),
+        branches=tuple(branch_from_message(inner) for inner in then.branches),
+    )
+
+
+def _unpack(
+    trajectory: JointTrajectory | ConditionalJointTrajectory, triggers, branches
+) -> tuple[JointTrajectory, tuple[Trigger, ...], tuple[Branch, ...]]:
+    """A plain trajectory passes through; a message gives its nominal path, then its own triggers and branches
+    followed by any passed alongside it."""
+    if not isinstance(trajectory, ConditionalJointTrajectory):
+        return trajectory, tuple(triggers), tuple(branches)
+    return (
+        trajectory.trajectory,
+        (*(trigger_from_message(trigger) for trigger in trajectory.triggers), *triggers),
+        (*(branch_from_message(branch) for branch in trajectory.branches), *branches),
+    )
 
 
 class SpliceError(ValueError):
@@ -178,26 +234,28 @@ class BranchingJointTrajectoryController(_TrajectoryStreamer):
 
     def load(
         self,
-        trajectory: JointTrajectory,
+        trajectory: JointTrajectory | ConditionalJointTrajectory,
         *,
         name: str = "primary",
         triggers: tuple[Trigger, ...] = (),
         branches: tuple[Branch, ...] = (),
     ) -> None:
         """Hard replace: `trajectory` runs from the next tick (its t = 0), dropping any pending splice and
-        the old segment's events. Accepted in any status, an abort included (as the JTC)."""
+        the old segment's events. Accepted in any status, an abort included (as the JTC). A
+        `ConditionalJointTrajectory` brings its own triggers and branches."""
+        trajectory, triggers, branches = _unpack(trajectory, triggers, branches)
         sampler = TrajectorySampler(trajectory)
         self._check_branches(sampler, tuple(branches))
         self._start_segment(trajectory, name, triggers, branches, clock=0.0, fresh=True)
         self._pending_splice = None
         self._emit("load", name, 0.0, {})
 
-    def replace_input(self, message: JointTrajectory) -> None:
+    def replace_input(self, message: JointTrajectory | ConditionalJointTrajectory) -> None:
         self.load(message)
 
     def splice(
         self,
-        trajectory: JointTrajectory,
+        trajectory: JointTrajectory | ConditionalJointTrajectory,
         *,
         at_s: float,
         name: str,
@@ -206,7 +264,9 @@ class BranchingJointTrajectoryController(_TrajectoryStreamer):
     ) -> None:
         """Switch to `trajectory` when the active clock crosses `at_s` (its t = 0 maps there). A later
         splice before this one takes effect replaces it. Raises SpliceError, changing nothing, for a past
-        `at_s` or a start off `predicted_state(at_s)`."""
+        `at_s` or a start off `predicted_state(at_s)`. A `ConditionalJointTrajectory` brings its own
+        triggers and branches."""
+        trajectory, triggers, branches = _unpack(trajectory, triggers, branches)
         segment = self._require_segment("splice")
         if self.status == "aborted":
             raise SpliceError("the controller aborted and holds where the arm was; load() a new trajectory")
@@ -225,9 +285,12 @@ class BranchingJointTrajectoryController(_TrajectoryStreamer):
             trajectory, at_s, name, tuple(triggers), tuple(branches), replaced
         )
 
-    def arm_branch(self, branch: Branch) -> None:
-        """Attach `branch` to the active segment. Raises SpliceError for a decision point already passed or
-        a branch that does not start at the predicted state there."""
+    def arm_branch(self, branch: Branch | TrajectoryBranch) -> None:
+        """Attach `branch` (a callable `Branch` or a message `TrajectoryBranch`) to the active segment. Raises
+        SpliceError for a decision point already passed or a branch that does not start at the predicted
+        state there."""
+        if isinstance(branch, TrajectoryBranch):
+            branch = branch_from_message(branch)
         segment = self._require_segment("arm a branch")
         if not segment.is_pending(branch.at_s):
             raise SpliceError(
