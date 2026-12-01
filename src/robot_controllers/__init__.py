@@ -7,6 +7,13 @@ Import a controller through the registry, or its module directly::
     command, defines = jtc.tick(joint_state, dt)
 """
 
+from robot_controllers.controllers.branching_jtc import (
+    Branch,
+    BranchingJointTrajectoryController,
+    ControllerEvent,
+    SpliceError,
+    Trigger,
+)
 from robot_controllers.core import (
     HUB_PROJECT,
     WANDB_ENTITY,
@@ -23,6 +30,11 @@ __version__ = "0.1.0"
 __all__ = [
     "BOXES",
     "CONTROLLERS",
+    "Branch",
+    "BranchingJointTrajectoryController",
+    "ControllerEvent",
+    "SpliceError",
+    "Trigger",
     "HUB_PROJECT",
     "WANDB_ENTITY",
     "Box",

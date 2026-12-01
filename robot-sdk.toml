@@ -51,6 +51,15 @@ symbols = [
   "robot_controllers.controllers.layout.LayoutController",
   "robot_controllers.controllers.layout.LayoutController.replace_input",
   "robot_controllers.controllers.joint_trajectory.JointTrajectoryController",
+  "robot_controllers.controllers.branching_jtc.BranchingJointTrajectoryController",
+  "robot_controllers.controllers.branching_jtc.BranchingJointTrajectoryController.load",
+  "robot_controllers.controllers.branching_jtc.BranchingJointTrajectoryController.splice",
+]
+
+[[produces]]
+type = "robot_msgs.sensor.JointState"
+symbols = [
+  "robot_controllers.controllers.branching_jtc.BranchingJointTrajectoryController.predicted_state",
 ]
 
 # Added 2026-11-30 from the scanner's own rows: public API the code has that this file did not declare yet.
@@ -96,3 +105,8 @@ symbol = "robot_controllers.controllers.layout.LayoutController"
 place = "mind.controllers"
 name = "Joint impedance controller"
 symbol = "robot_controllers.controllers.joint_impedance.JointImpedanceController"
+
+[[boxes]]
+place = "mind.controllers"
+name = "Branching joint trajectory controller (splices, decision-point branches, path-time triggers)"
+symbol = "robot_controllers.controllers.branching_jtc.BranchingJointTrajectoryController"
