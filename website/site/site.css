@@ -1,6 +1,6 @@
-/* robotmsgs.com: calm, shadcn-like docs. Tokens first; dark is the default. */
+/* robotmsgs.com: calm, shadcn-like docs. Tokens first; the page follows the OS scheme unless toggled or pinned. */
 :root {
-  --bg: #fff; --bg-soft: #fafafa; --fg: #09090b; --fg2: #3f3f46; --muted: #71717a; --faint: #a1a1aa;
+  --bg: #fff; --bg-soft: #fafafa; --fg: #09090b; --fg2: #3f3f46; --muted: #71717a; --faint: #85858e;
   --border: #e4e4e7; --border-strong: #d4d4d8; --hover: #f4f4f5; --code-bg: #f6f6f8;
   --accent: #15803d; --accent-bg: rgba(21, 128, 61, 0.1);
   --tok-keyword: #7c3aed; --tok-string: #15803d; --tok-number: #c2410c; --tok-comment: #8b8b94;
@@ -8,6 +8,8 @@
   --header-h: 56px; --sans: "Geist", "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
   --mono: "Geist Mono", ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
   color-scheme: light;
+  /* WHY --faint #85858e, not #a1a1aa: #a1a1aa read 2.0-2.6:1 on the light surfaces (theme_check, 2026-11-30);
+     #85858e stays a step under --muted and clears 3:1 on bg, bg-soft, hover and code-bg. */
 }
 :root[data-theme="dark"] {
   --bg: #09090b; --bg-soft: #0e0e11; --fg: #fafafa; --fg2: #d4d4d8; --muted: #a1a1aa; --faint: #71717a;
@@ -242,7 +244,8 @@ body.wide .main { max-width: 1040px; margin: 0 auto; width: 100%; }
 .vt { appearance: none; background: none; border: 0; border-bottom: 2px solid transparent; color: var(--muted); font: inherit; font-size: 14px; padding: 8px 12px; cursor: pointer; white-space: nowrap; display: inline-flex; align-items: center; gap: 8px; margin-bottom: -1px; }
 .vt:hover { color: var(--fg); }
 .vt[aria-selected="true"] { color: var(--fg); border-bottom-color: var(--accent); }
-.vt[data-empty] { opacity: .55; }
+/* WHY --faint, not opacity .55: faded --muted read 2.1:1 on white once the page followed a light OS (2026-11-30). */
+.vt[data-empty], .vt[data-empty] .vt-dims { color: var(--faint); }
 .vt-dims { font-size: 11px; font-family: var(--mono, "Geist Mono", monospace); border: 1px solid var(--border); border-radius: 999px; padding: 0 6px; color: var(--muted); }
 .vt:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: 6px; }
 .vp-frame { position: relative; height: 520px; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; background: var(--code-bg, #111); margin: 12px 0 6px; }
