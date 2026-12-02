@@ -67,7 +67,7 @@ def nice_max(value):
     return math.ceil(value / 10) * 10
 
 
-def frame(ax: Axes, xs, *, y_label: str, x_label: bool = True, ticks: int = 4) -> list[str]:
+def frame(ax: Axes, xs, *, y_label: str, x_label: bool = True, ticks: int = 4, skip_x_labels=()) -> list[str]:
     out = []
     for i in range(ticks + 1):
         v = ax.ymax * i / ticks
@@ -77,7 +77,8 @@ def frame(ax: Axes, xs, *, y_label: str, x_label: bool = True, ticks: int = 4) -
     for v in xs:
         x = ax.x(v)
         out.append(f'<line x1="{x:.1f}" x2="{x:.1f}" y1="{ax.h - ax.b}" y2="{ax.h - ax.b + 4}" class="axis"/>')
-        out.append(f'<text x="{x:.1f}" y="{ax.h - ax.b + 17}" class="tick" text-anchor="middle">{v:g}×</text>')
+        if v not in skip_x_labels:
+            out.append(f'<text x="{x:.1f}" y="{ax.h - ax.b + 17}" class="tick" text-anchor="middle">{v:g}×</text>')
     out.append(f'<line x1="{ax.l}" x2="{ax.w - ax.r}" y1="{ax.h - ax.b}" y2="{ax.h - ax.b}" class="axis"/>')
     if y_label:
         out.append(f'<text x="{ax.l - 40}" y="{ax.t + (ax.h - ax.t - ax.b) / 2:.0f}" class="label" text-anchor="middle" '
@@ -148,9 +149,14 @@ def main_chart(summary, fractions, real_rms, real_stop) -> str:
     out = [f'<svg viewBox="0 0 {ax.w} {ax.h}" role="img" aria-label="Claw-centre error against speed fraction" '
            'class="chart">']
     out += frame(ax, fractions, y_label="claw-centre error, mm (median over legs)")
-    out += reference(ax, real_rms, f"real arm, in motion (RMS): {real_rms:.2f} mm")
-    out += reference(ax, real_stop, f"real arm, at the stop: {real_stop:.2f} mm", below=True)
+    # the real arm's two medians: dotted lines across, labelled in the end-label column with the series so the
+    # labels never sit on a data line
     labels = []
+    for value, text in ((real_rms, f"real arm, in motion (RMS): {real_rms:.2f} mm"),
+                        (real_stop, f"real arm, at the stop: {real_stop:.2f} mm")):
+        y = ax.y(value)
+        out.append(f'<line x1="{ax.l}" x2="{ax.w - ax.r}" y1="{y:.1f}" y2="{y:.1f}" class="ref"/>')
+        labels.append((y, fractions[-1], value, text, "var(--ref)"))
     for run, rms, stop in lines:
         color = COLOR[run]
         if run == "plain":
@@ -189,15 +195,21 @@ def group_charts(summary, fractions, track) -> str:
     ymax = nice_max(max(values) * 1.1)
     panels = []
     for g in groups:
-        ax = Axes(300, 220, 30, 14, 26, 36, fractions, ymax)
+        ax = Axes(300, 236, 30, 14, 42, 36, fractions, ymax)
         out = [f'<svg viewBox="0 0 {ax.w} {ax.h}" role="img" aria-label="{esc(GROUP_WORDS[g])}" class="panel">']
-        out += frame(ax, fractions, y_label="", x_label=False)
+        out += frame(ax, fractions, y_label="", x_label=False, skip_x_labels=(0.75, 1.5))
         real = (track.get("per_group") or {}).get(g) or {}
-        if real.get("real_tcp_rms_mm_median") is not None:
-            out += reference(ax, real["real_tcp_rms_mm_median"], f"real RMS {real['real_tcp_rms_mm_median']:.1f} mm", right=True)
-        if real.get("real_tcp_end_mm_median") is not None:
-            out += reference(ax, real["real_tcp_end_mm_median"], f"real stop {real['real_tcp_end_mm_median']:.1f} mm",
-                             below=True, right=True)
+        # the real arm's medians as unlabelled dotted lines; their values go in the caption under the title,
+        # so the labels never sit on the data or on each other
+        real_bits = []
+        for key, word in (("real_tcp_rms_mm_median", "RMS"), ("real_tcp_end_mm_median", "stop")):
+            if real.get(key) is not None:
+                y = ax.y(real[key])
+                out.append(f'<line x1="{ax.l}" x2="{ax.w - ax.r}" y1="{y:.1f}" y2="{y:.1f}" class="ref"/>')
+                real_bits.append(f"{word} {real[key]:.1f}")
+        if real_bits:
+            out.append(f'<text x="8" y="32" class="reflabel">real arm at 1× (dotted): {esc(", ".join(real_bits))} mm'
+                       "</text>")
         n = None
         for run in ("jtc_deployed", "soft_z_07"):
             rms, stop = [], []
@@ -378,7 +390,8 @@ h1 { font-size: 24px; margin: 0 0 4px; } h2 { font-size: 18px; margin: 34px 0 6p
 .lead { font-size: 18px; line-height: 1.45; background: var(--surface-1); border: 1px solid var(--border);
   border-radius: 10px; padding: 16px 18px; margin: 16px 0; }
 .muted, small { color: var(--text-secondary); } p { max-width: 900px; }
-.card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+.card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; padding: 14px; overflow-x: auto; }
+.chart { min-width: 760px; }
 svg { width: 100%; height: auto; display: block; font-family: inherit; }
 .grid { stroke: var(--grid); stroke-width: 1; } .axis { stroke: var(--axis); stroke-width: 1; }
 .ref { stroke: var(--ref); stroke-width: 1.5; stroke-dasharray: 2 3; }
@@ -394,7 +407,7 @@ svg { width: 100%; height: auto; display: block; font-family: inherit; }
 table { border-collapse: collapse; width: 100%; font-size: 13.5px; }
 th, td { padding: 6px 10px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
 th { font-weight: 600; background: var(--surface-1); } table.num td { font-variant-numeric: tabular-nums; }
-tr:last-child td { border-bottom: none; } code { font-size: 12.5px; }
+tr:last-child td { border-bottom: none; } code { font-size: 12.5px; overflow-wrap: anywhere; }
 ul { padding-left: 20px; } li { margin: 3px 0; }
 """
     legend = ('<div class="legend">'
@@ -413,7 +426,7 @@ ul { padding-left: 20px; } li { margin: 3px 0; }
 <h1>Real-leg speed sweep <span class="muted" style="font-weight:400">— five-bar twin, sim only</span></h1>
 <div class="muted">run <code>{esc(gen.get('run_id'))}</code> · commit <code>{esc(gen.get('commit'))}</code> ·
 {episodes} episodes · {legs['replayed']} of {legs['dataset_total']} real legs · {esc(gen.get('date'))} ·
-wall {fmt((gen.get('wall_s') or 0) / 60, 0)} min</div>
+wall {fmt((gen.get('wall_s') or 0) / 60, 1)} min</div>
 
 <div class="lead">{lead}</div>
 
@@ -468,7 +481,9 @@ to the bench (j2 = J2 − 90°, c1 = C1 − 137.4586°).</li>
 ticks; both kept in the ledger and out of the medians.</li>
 <li><b>Failed groups:</b> {len(errors)}.</li>
 <li>Definition: <code>docs/real_leg_sweep.md</code> (frozen before the run). Ledger:
-<code>results/real_leg_sweep/results.json</code>. Rows stream: <code>{esc(gen.get('stream'))}</code>.</li>
+<code>results/real_leg_sweep/results.json</code>. Rows stream: <code>{esc(gen.get('stream') or f"results/real_leg_sweep/runs/{gen.get('run_id')}/rows.{gen.get('stage') or 'full'}.jsonl")}</code>
+(git-ignored). Run on <code>{esc(gen.get('host'))}</code>, {gen.get('workers')} workers, Python {esc(gen.get('python'))},
+{fmt((gen.get('wall_s') or 0) / 60, 1)} min wall.</li>
 </ul>
 </main></body></html>
 """
