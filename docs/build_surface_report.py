@@ -16,8 +16,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 MEDIA = ROOT / "reports" / "media" / "force-surface-following-2026-12-01"
 OUT = ROOT / "reports" / "media" / "force-surface-following-2026-12-01.html"
-# WHY absolute() and not resolve(): this checkout is a symlink into bam_ws; the box is its sibling under the link's root
-STUDY = Path(__file__).absolute().parents[2] / "bed_level_calibration_agent" / "site" / "analysis" / "sweep-vs-touch.json"
+# WHY several roots: this checkout is a symlink into bam_ws, so the box is a sibling of the link, not of the target
+_BOX_ROOTS = [Path(__file__).absolute().parents[2], Path.home(), ROOT.parent]
+STUDY = next((r / "bed_level_calibration_agent" / "site" / "analysis" / "sweep-vs-touch.json" for r in _BOX_ROOTS
+              if (r / "bed_level_calibration_agent" / "site" / "analysis" / "sweep-vs-touch.json").exists()),
+             _BOX_ROOTS[0] / "bed_level_calibration_agent" / "site" / "analysis" / "sweep-vs-touch.json")
 
 
 def _b64(path: Path) -> str:
