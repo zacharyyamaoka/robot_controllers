@@ -995,6 +995,7 @@ the plain `JointTrajectoryController` (`controllers/joint_trajectory.py`) and ad
    dw/dtau (q_new - q_old). Feed-forward effort is faded with the same weight. `done` waits for the fade; the path
    tolerance watches the blended reference. `replace_input` and the first trajectory after an abort are never blended.
    The fade also bends a switch that was already continuous, so a caller that plans from `predicted_state` keeps 0.
+   At most 4 fades run at once (`MAX_FADES`), see "Fades are bounded" below.
 6. **Status for the layer above, as data**: `status` (of the active trajectory: `running` / `done` / `aborted`; there is
    no `idle`, the plain controller is always built with a trajectory), `clock_s`, `time_remaining_s`, `active_name`
    (`""` unless a submit named it), `pending` (`(name, at_s)` or None) and `drain_events()`: frozen
@@ -1019,8 +1020,15 @@ Where this differs from the stock controller, on purpose:
 
 - Stock drops a new trajectory's points that lie in the past and runs the rest; here a past `at_s` refuses it whole, as
   `splice` does. A caller that is late re-plans from a later `predicted_state`.
-- Stock bridges from the old trajectory to the first new point with a spline. Here the caller plans from the predicted
-  state and the controller checks the join; the blend of 5 is the only shaping the controller does.
+- No bridge. Stock samples the old trajectory at the handoff and interpolates from that point to the new trajectory's
+  first point. Here nothing is interpolated between the two: a trajectory whose first sample is at t > 0 holds that first
+  sample's position from the switch until its own clock reaches it, so with `blend_s` 0 the command steps there unless
+  the caller planned from `predicted_state` (the continuity check, when on, refuses the step). The blend of 5 is the
+  only shaping the controller does.
+- No partial goal. Stock, with `allow_partial_joints_goal`, takes a goal for a subset of the joints while the others
+  keep their old waypoints, and it sorts a goal's joints into its own order (`sort_to_local_joint_order` in its source).
+  Here a submit whose joints differ from the active trajectory's in set or in order is refused `bad_trajectory`: every
+  trajectory names every joint, in the one order.
 - Stock has no check against the measured state; `start_tolerance_rad` follows MoveIt's `allowed_start_tolerance`.
 
 Decided in the build, where the brief left it open:
@@ -1030,7 +1038,23 @@ Decided in the build, where the brief left it open:
   arm is on at `at_s`. `predicted_state` still follows the pending one, which is what will run if nothing more is sent.
 - **`status` is the active trajectory's.** It reads `done` while another one waits past its end; `pending` and
   `active_name` say the rest, so "my trajectory finished" is `active_name == mine and status == "done"`.
+- **Fades are bounded** (round 2, same day). Up to 4 overlapping fades (`MAX_FADES` in `controllers/_switching.py`) are
+  mixed exactly as 5 says. A blended switch that arrives while 4 are still running lets go of the fade it interrupts
+  instead of stacking on it: of that fade's two sides the one carrying less of the command is dropped (the trajectory
+  just switched to while its weight is under a half, else everything it was fading from), and the side kept is shifted
+  by the constant gap to the command at that instant, which then fades out with it. The position and feed-forward never
+  step, the newest trajectory is still exactly what is commanded `blend_s` after its switch, and a tick costs the same
+  however often submits come. The commanded velocity steps by the weight dropped times the two sides' velocity
+  difference, which for a submit every tick is w(dt / blend_s) of it. WHY: a tree that re-submits every tick with a long
+  blend deepened the chain by one fade per tick, so a tick's cost grew with the submit rate and `tick` raised
+  RecursionError near 500 of them. WHY the interrupted fade and not the oldest: the newest trajectory has had no time
+  to gain weight, so dropping it changes nothing, and the older fades run to their ends and make room (under submits
+  that never pause the command is at most about one `blend_s` behind); freezing the oldest instead would keep the arm
+  on the first trajectory for as long as submits keep coming.
 
 Acceptance: `tests/test_acceptance_submit_*.py`, written and committed before the build (`2184117`) and read-only to it;
-its open details are tabled in `tests/test_acceptance_submit_README.md`. The builder's own cases (overlapping fades, the
-prediction during a fade, aborts and the pending slot) are `tests/test_joint_trajectory_submit.py`.
+its open details are tabled in `tests/test_acceptance_submit_README.md`. Round 2 added
+`tests/test_acceptance_submit_r2_*.py` (`2d16790`, before the fix): a storm of overlapping fades, tolerances inclusive
+at the boundary, an abort dropping the pending trajectory, and the two differences from stock above. The builder's own
+cases (overlapping fades and their bound, the prediction during a fade, aborts and the pending slot) are
+`tests/test_joint_trajectory_submit.py`.
