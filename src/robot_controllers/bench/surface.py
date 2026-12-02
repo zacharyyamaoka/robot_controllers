@@ -1,23 +1,24 @@
-"""Surface-following bench: the UR5e with a Robotiq 2F-85 (closed, rigid) above a table, a belt, a raised column
-or a slope, in MuJoCo, driven by the surface-following controller through the same moteus board model and bus
-as every other plant here (`Ur5ePlant` with a mounted scene). CONTRACT amendment 6.
+"""Surface bench: the UR5e with a Robotiq 2F-85 (closed, rigid) against planes of any orientation - a table, a belt, a
+raised column, a slope, a vertical wall - in MuJoCo, driven through the same moteus board model and bus as every other
+plant here (`Ur5ePlant` with a mounted scene). CONTRACT amendments 6-7.
 
     from robot_controllers.bench.surface import SCENES, run_surface, surface_metrics
-    log = run_surface(SCENES["table_slide"])
+    log = run_surface(SCENES["table_slide"])                    # the force admittance controller alone
+    log = run_surface(SCENES["table_edge"], driver_factory=f)   # any driver, e.g. robot_skills' follow_surface
     surface_metrics(log)
 
 - **Arm.** `Ur5ePlant`'s vendored UR5e (its truth: armature, Coulomb, viscous, 150/28 N·m caps) and its boards,
   through `model_factory`, so the dynamics are the bench's own. With `visuals=True` the Menagerie UR5e and 2F-85
-  meshes are added as massless, non-colliding geoms (only for video; the dynamics do not change, a test pins it).
-- **Gripper.** The 2F-85 closed: its four pad boxes at the closed pose (from the Menagerie model's own linkage,
-  `GRIPPER_*` constants; a test re-derives them when the Menagerie is present), one rigid body of 1.05 kg (the
-  Menagerie model's mass). The tool point is the fingertip (`fingertip` site), 173.4 mm out from the flange.
-- **Force sensing.** A wrist F/T between flange and gripper (MuJoCo force + torque sensors at the `ft` site), as a
-  UR5e e-Series has built in; reported as the external wrench on the tool in the tool frame, raw (gripper weight
-  included), with white noise σ = `FT_NOISE_N` (UR5e datasheet: force precision 3.5 N, read as ~3.5 σ).
+  meshes are added as massless, non-colliding geoms (only for video; a test pins that the dynamics do not change).
+- **Gripper.** The 2F-85 closed (`GRIPPER_*` constants from the Menagerie linkage), one rigid body of 1.05 kg with a
+  rounded tip; the tool point is the fingertip (`fingertip` site), 173.4 mm out from the flange.
+- **Force sensing.** A wrist F/T between flange and gripper (MuJoCo force + torque sensors at the `ft` site), as a UR5e
+  e-Series has built in; reported as the external wrench on the tool in the tool frame, raw (gripper weight included),
+  with white noise σ = `FT_NOISE_N` (UR5e datasheet: force precision 3.5 N, read as ~3.5 σ).
 - **Bus.** UR RTDE: 500 Hz host, 1 ms each way.
-- **Truth for the metrics** is MuJoCo's own: contact normal force between the pads and the surfaces, and the
-  fingertip's true position. The controller never sees either.
+- **Scenes** are planes (`SurfaceScene`: start and end on the plane, its normal, an optional edge point); the tool is held
+  with z into the plane and x along the travel. Truth for the metrics is MuJoCo's own: contact normal force and the
+  fingertip's true position. The driver never sees either.
 """
 
 from __future__ import annotations
@@ -39,11 +40,10 @@ from robot_controllers.bench.ur5e import (
     Ur5eTruth,
     ur5e_board_config,
 )
-from robot_controllers.controllers.surface_following import (
-    PHASES,
-    StepDetectorConfig,
-    SurfaceFollowingConfig,
-    SurfaceFollowingController,
+from robot_controllers.controllers.cartesian_admittance import (
+    CartesianAdmittanceConfig,
+    CartesianAdmittanceController,
+    rotvec,
 )
 
 MENAGERIE = Path.home() / ".cache" / "mujoco_menagerie"
@@ -78,7 +78,8 @@ FRICTION_SLIP_M_S = 0.02  # below this slip speed the Coulomb law is smoothed (t
 
 @dataclass(frozen=True)
 class Block:
-    """A static box: centre (m), half sizes (m), tilt about world y (deg), colour, and whether it is a surface."""
+    """A static box: centre (m), half sizes (m), orientation (wxyz quaternion, or a tilt about world y in deg), colour,
+    and whether it is a surface (collides with the tip)."""
 
     name: str
     centre: tuple[float, float, float]
@@ -86,44 +87,68 @@ class Block:
     rgba: tuple[float, float, float, float] = (0.25, 0.27, 0.3, 1.0)
     tilt_deg: float = 0.0
     surface: bool = True
+    quat: tuple[float, float, float, float] | None = None
+
+    def quaternion(self) -> list[float]:
+        if self.quat is not None:
+            return list(self.quat)
+        tilt = math.radians(self.tilt_deg)
+        return [math.cos(tilt / 2), 0.0, math.sin(tilt / 2), 0.0]
 
 
 @dataclass(frozen=True)
 class SurfaceScene:
-    """One surface-following task: the blocks, the slide (start, end, speed), the set force and the truth."""
+    """One surface-following task on a plane: the blocks, the slide (start and end ON the plane, so the travel is in
+    it), the plane's normal (out of the surface) and, when the surface ends on the way, a point on its edge.
+
+    The tool is held with its z along -normal and its x along the travel (the closed fingers' separation axis)."""
 
     name: str
     title: str
     blocks: tuple[Block, ...]
-    start_xy: tuple[float, float]
-    end_xy: tuple[float, float]
-    surface_z_at_start: float  # the true top under the start (m)
+    start: tuple[float, float, float]
+    end: tuple[float, float, float]
+    normal: tuple[float, float, float] = (0.0, 0.0, 1.0)
+    edge_point: tuple[float, float, float] | None = None
     speed_m_s: float = 0.05
-    approach_height_m: float = 0.02  # the fingertip starts this far above the surface
+    approach_height_m: float = 0.02  # the fingertip starts this far off the surface, along the normal
     force_n: float = 10.0
-    true_edge_x: float | None = None  # where the surface ends along x (m), for the step tests
     expect_step: bool = False
     hold_after_s: float = 0.6
     camera: tuple[float, float, float, float, float, float] = (0.47, 0.0, 0.17, 0.85, 105.0, -14.0)
 
-    def surface_z(self, x: float) -> float | None:
-        """The true top surface z at (x, start y), or None off every surface."""
-        best = None
-        y = self.start_xy[1]
-        for block in self.blocks:
-            if not block.surface:
-                continue
-            cx, cy, cz = block.centre
-            hx, hy, hz = block.half
-            tilt = math.radians(block.tilt_deg)
-            # the top face of a box tilted about y: z = cz + hz / cos(t) - (x - cx) tan(t)
-            if abs(y - cy) > hy:
-                continue
-            if abs((x - cx) * math.cos(tilt)) > hx * 1.0000001:
-                continue
-            z = cz + hz / math.cos(tilt) - (x - cx) * math.tan(tilt)
-            best = z if best is None else max(best, z)
-        return best
+    @property
+    def n(self) -> np.ndarray:
+        v = np.asarray(self.normal, float)
+        return v / np.linalg.norm(v)
+
+    @property
+    def travel(self) -> np.ndarray:
+        d = np.asarray(self.end, float) - np.asarray(self.start, float)
+        d = d - self.n * float(self.n @ d)
+        return d / np.linalg.norm(d)
+
+    @property
+    def tool_rotation(self) -> np.ndarray:
+        """Tool axes in the world: x along the travel, z into the surface (-normal), y = z × x."""
+        x, z = self.travel, -self.n
+        return np.column_stack([x, np.cross(z, x), z])
+
+    def height(self, p: np.ndarray) -> np.ndarray:
+        """Height of points (…, 3) above the plane (along the normal), m."""
+        return (np.asarray(p, float) - np.asarray(self.start, float)) @ self.n
+
+    def on_surface(self, p: np.ndarray) -> np.ndarray:
+        """Whether points (…, 3) lie over the surface (before its edge along the travel), bool."""
+        p = np.asarray(p, float)
+        if self.edge_point is None:
+            return np.ones(p.shape[:-1], bool)
+        return (p - np.asarray(self.edge_point, float)) @ self.travel < 0.0
+
+    # the flat scenes' old fields, read by the plots
+    @property
+    def true_edge_x(self) -> float | None:
+        return None if self.edge_point is None else float(self.edge_point[0])
 
 
 def _belt_blocks(x0: float, x1: float, top: float, width: float = 0.5) -> tuple[Block, ...]:
@@ -144,30 +169,91 @@ def _belt_blocks(x0: float, x1: float, top: float, width: float = 0.5) -> tuple[
     )
 
 
+def _rotation_to_quat(rotation: np.ndarray) -> tuple[float, float, float, float]:
+    import mujoco
+
+    quat = np.zeros(4)
+    mujoco.mju_mat2Quat(quat, np.asarray(rotation, float).reshape(9))
+    return tuple(float(v) for v in quat)
+
+
+def plane_normal(about_x_deg: float, about_y_deg: float) -> np.ndarray:
+    """The world-up normal turned about x, then about y: n = Ry(b) Rx(a) (0, 0, 1)."""
+    a, b = math.radians(about_x_deg), math.radians(about_y_deg)
+    n = np.array([0.0, -math.sin(a), math.cos(a)])
+    return np.array([n[0] * math.cos(b) + n[2] * math.sin(b), n[1], -n[0] * math.sin(b) + n[2] * math.cos(b)])
+
+
+def plane_scene(name: str, about_x_deg: float, about_y_deg: float, *, centre=(0.45, 0.0, 0.16), edge: bool = True,
+                run_on_m: float = 0.03, past_edge_m: float = 0.035, speed_m_s: float = 0.05,
+                approach_height_m: float = 0.015) -> SurfaceScene:
+    """A slab whose top face is the plane through `centre` with normal plane_normal(a, b), the slide in that plane
+    along the travel direction (+y projected on the plane, else +x). With `edge` the slab ends `run_on_m` after the
+    start along the travel and the slide goes `past_edge_m` beyond it; without, the slab runs on (the negative case)."""
+    n = plane_normal(about_x_deg, about_y_deg)
+    for preferred in (np.array([0.0, 1.0, 0.0]), np.array([1.0, 0.0, 0.0])):
+        u = preferred - n * float(n @ preferred)
+        if np.linalg.norm(u) > 0.5:
+            break
+    u = u / np.linalg.norm(u)
+    w = np.cross(n, u)
+    c = np.asarray(centre, float)
+    start = c - u * run_on_m
+    slab_half_u, slab_half_w, thick = 0.06, 0.06, 0.02
+    face_centre = c - u * slab_half_u if edge else c
+    if not edge:
+        slab_half_u = 0.12
+    block = Block("slab", tuple(face_centre - n * thick), (slab_half_u, slab_half_w, thick), (0.2, 0.35, 0.45, 1.0),
+                  quat=_rotation_to_quat(np.column_stack([u, w, n])))
+    end = (c + u * past_edge_m) if edge else (start + u * (run_on_m + past_edge_m))
+    title = f"plane {about_x_deg:+.0f}° about x, {about_y_deg:+.0f}° about y" + (" with an edge" if edge else ", no edge")
+    return SurfaceScene(name, title, (block,), start=tuple(start), end=tuple(end), normal=tuple(n),
+                        edge_point=tuple(c) if edge else None, expect_step=edge, speed_m_s=speed_m_s,
+                        approach_height_m=approach_height_m, hold_after_s=0.4,
+                        camera=(float(c[0]), float(c[1]), float(c[2]), 0.85, 105.0, -14.0))
+
+
+def wall_scene(speed_m_s: float = 0.05, *, name: str = "vertical_wall", end_y: float = 0.13) -> SurfaceScene:
+    """A vertical wall facing the robot (normal -x) at x = 0.56 m, ending at y = +0.08 m; slide along +y at z = 0.25 m
+    to `end_y` (past the edge by default; `vertical_wall_slide` stays on the wall)."""
+    wall = Block("wall", (0.58, -0.07, 0.20), (0.02, 0.15, 0.20), (0.78, 0.74, 0.66, 1.0))
+    floor_slab = Block("plinth", (0.58, -0.07, 0.0), (0.06, 0.17, 0.004), (0.4, 0.4, 0.42, 1.0), surface=False)
+    title = ("Vertical wall: press sideways at 10 N, slide along it, name its edge" if end_y > 0.08
+             else "Vertical wall: press sideways at 10 N and slide along it (stays on the wall)")
+    return SurfaceScene(name, title,
+                        (wall, floor_slab), start=(0.56, -0.08, 0.25), end=(0.56, end_y, 0.25), normal=(-1.0, 0.0, 0.0),
+                        edge_point=(0.56, 0.08, 0.25), expect_step=True, speed_m_s=speed_m_s,
+                        camera=(0.52, 0.02, 0.24, 0.95, 205.0, -12.0))
+
+
+_SLOPE = math.radians(4.0)
 SCENES: dict[str, SurfaceScene] = {
     scene.name: scene
     for scene in (
         SurfaceScene(
             "table_slide", "Table slide: land on the belt and slide 25 cm at 10 N",
-            _belt_blocks(0.15, 0.80, 0.10), start_xy=(0.33, 0.0), end_xy=(0.58, 0.0), surface_z_at_start=0.10,
+            _belt_blocks(0.15, 0.80, 0.10), start=(0.33, 0.0, 0.10), end=(0.58, 0.0, 0.10),
         ),
         SurfaceScene(
             "table_edge", "Table edge: slide off the end of the table",
-            _belt_blocks(0.10, 0.50, 0.10), start_xy=(0.40, 0.0), end_xy=(0.62, 0.0), surface_z_at_start=0.10,
-            true_edge_x=0.50, expect_step=True,
+            _belt_blocks(0.10, 0.50, 0.10), start=(0.40, 0.0, 0.10), end=(0.62, 0.0, 0.10),
+            edge_point=(0.50, 0.0, 0.10), expect_step=True,
         ),
         SurfaceScene(
             "column_edge", "Column edge: land on a raised column and slide off its edge",
             _belt_blocks(0.15, 0.80, 0.05)
             + (Block("column", (0.45, 0.0, 0.05 + 0.04), (0.04, 0.04, 0.04), (0.85, 0.45, 0.15, 1.0)),),
-            start_xy=(0.45, 0.0), end_xy=(0.60, 0.0), surface_z_at_start=0.13, true_edge_x=0.49, expect_step=True,
+            start=(0.45, 0.0, 0.13), end=(0.60, 0.0, 0.13), edge_point=(0.49, 0.0, 0.13), expect_step=True,
         ),
         SurfaceScene(
             "slope", "Gentle slope (no step): a 4° ramp the tool must follow without naming a step",
             (Block("ramp", (0.47, 0.0, 0.08), (0.30, 0.25, 0.02), (0.2, 0.35, 0.45, 1.0), tilt_deg=4.0),),
-            start_xy=(0.33, 0.0), end_xy=(0.60, 0.0), surface_z_at_start=0.08 + 0.02 / math.cos(math.radians(4.0))
-            - (0.33 - 0.47) * math.tan(math.radians(4.0)),
+            start=(0.33, 0.0, 0.08 + 0.02 / math.cos(_SLOPE) + 0.14 * math.tan(_SLOPE)),
+            end=(0.60, 0.0, 0.08 + 0.02 / math.cos(_SLOPE) - 0.13 * math.tan(_SLOPE)),
+            normal=(math.sin(_SLOPE), 0.0, math.cos(_SLOPE)),
         ),
+        wall_scene(),
+        wall_scene(name="vertical_wall_slide", end_y=0.06),
     )
 }
 
@@ -313,8 +399,7 @@ def _add_world(spec: Any, scene: SurfaceScene, visuals: bool) -> None:
         spec.visual.global_.offwidth = 1280
         spec.visual.global_.offheight = 720
     for block in scene.blocks:
-        tilt = math.radians(block.tilt_deg)
-        quat = [math.cos(tilt / 2), 0.0, math.sin(tilt / 2), 0.0]
+        quat = block.quaternion()
         world.add_geom(
             name=block.name, type=mujoco.mjtGeom.mjGEOM_BOX, size=list(block.half), pos=list(block.centre),
             quat=quat, rgba=list(block.rgba), contype=1 if block.surface else 0, conaffinity=1 if block.surface else 0,
@@ -388,21 +473,36 @@ class SceneGravity:
         return self._out.copy()
 
 
-def solve_ik(model: Any, position: np.ndarray, rotation: np.ndarray = DOWN,
-             seed_q: tuple[float, ...] = (math.pi, -1.3, 1.8, -2.07, -1.5708, 0.0), iterations: int = 300) -> np.ndarray:
-    """Joint angles that put the fingertip at `position` with `rotation` (damped least squares from `seed_q`)."""
-    from robot_controllers.controllers.surface_following import _rotvec
+IK_SEEDS: tuple[tuple[float, ...], ...] = (
+    (math.pi, -1.3, 1.8, -2.07, -1.5708, 0.0),     # tool down over +x
+    (math.pi, -1.0, 1.6, -0.6, 1.5708, 0.0),       # tool forward (+x), wrist up
+    (math.pi, -1.4, 1.9, -0.5, -1.5708, 0.0),
+    (2.6, -1.2, 1.7, -1.2, -1.2, 0.5),
+    (3.6, -1.2, 1.7, -1.2, -2.0, -0.5),
+)
 
+
+def solve_ik(model: Any, position: np.ndarray, rotation: np.ndarray = DOWN,
+             seed_q: tuple[float, ...] | None = None, iterations: int = 400) -> np.ndarray:
+    """Joint angles that put the fingertip at `position` with `rotation` (damped least squares from each of IK_SEEDS,
+    or `seed_q`; the closest solution wins, wrapped into (-pi, pi])."""
     kinematics = SceneKinematics(model)
-    q = np.array(seed_q, dtype=float)
-    for _ in range(iterations):
-        p, r, j = kinematics(q)
-        error = np.concatenate([position - p, _rotvec(rotation @ r.T)])
-        if np.linalg.norm(error) < 1e-9:
-            break
-        q = q + j.T @ np.linalg.solve(j @ j.T + 1e-6 * np.eye(6), error)
-    # WHY wrap: the joints are limited to +-2 pi, and the base faces -x at pan 0 (the scene is at +x)
-    return (q + math.pi) % (2.0 * math.pi) - math.pi
+    best, best_miss = None, math.inf
+    for seed in ((seed_q,) if seed_q is not None else IK_SEEDS):
+        q = np.array(seed, dtype=float)
+        for _ in range(iterations):
+            p, r, j = kinematics(q)
+            error = np.concatenate([position - p, rotvec(rotation @ r.T)])
+            if np.linalg.norm(error) < 1e-10:
+                break
+            q = q + j.T @ np.linalg.solve(j @ j.T + 1e-6 * np.eye(6), error)
+        # WHY wrap: the joints are limited to +-2 pi (elbow +-pi), and the base faces -x at pan 0 (the scenes are at +x)
+        q = (q + math.pi) % (2.0 * math.pi) - math.pi
+        p, r, _ = kinematics(q)
+        miss = float(np.linalg.norm(position - p) + 0.1 * np.linalg.norm(rotvec(rotation @ r.T)))
+        if miss < best_miss - 1e-9:
+            best, best_miss = q, miss
+    return best
 
 
 # ── the plant ──────────────────────────────────────────────────────────────────────────────────────────────────
@@ -475,8 +575,8 @@ class SurfacePlant(Ur5ePlant):
         body = model.body("gripper").id
         velocity = np.zeros(6)
         mujoco.mj_objectVelocity(model, data, mujoco.mjtObj.mjOBJ_SITE, site, velocity, 0)
-        slip = velocity[3:].copy()
-        slip[2] = 0.0  # the surfaces here are level or gently tilted: the tangential slip is the horizontal part
+        n = self.surface_scene.n
+        slip = velocity[3:] - n * float(n @ velocity[3:])  # the tip's slip in the surface's plane
         speed = float(np.linalg.norm(slip))
         force = np.zeros(3)
         if normal_force > 0.0 and speed > 1e-9:
@@ -490,11 +590,12 @@ class SurfacePlant(Ur5ePlant):
 # ── the episode ────────────────────────────────────────────────────────────────────────────────────────────────
 
 
-def slide_path(scene: SurfaceScene, rotation: np.ndarray = DOWN, sample_s: float = 0.02) -> PoseTrajectory:
-    """The input message: a straight slide from start to end at the scene's speed, the tool held level. Its z is
-    the approach start height (the normal axis is force-controlled once in contact)."""
-    start = np.array([*scene.start_xy, scene.surface_z_at_start + scene.approach_height_m])
-    end = np.array([*scene.end_xy, start[2]])
+def slide_path(scene: SurfaceScene, sample_s: float = 0.02, dwell_s: float = 0.0) -> PoseTrajectory:
+    """A straight slide from start to end at the scene's speed, the tool held at scene.tool_rotation, the whole path
+    lifted `approach_height_m` off the plane along its normal (along the normal a force law takes over). `dwell_s`:
+    hold the start that long first (time to land when the path is driven by time)."""
+    lift = scene.n * scene.approach_height_m
+    start, end = np.asarray(scene.start, float) + lift, np.asarray(scene.end, float) + lift
     duration = float(np.linalg.norm(end - start)) / scene.speed_m_s
     steps = max(2, int(math.ceil(duration / sample_s)) + 1)
     t = np.linspace(0.0, duration, steps)
@@ -502,18 +603,43 @@ def slide_path(scene: SurfaceScene, rotation: np.ndarray = DOWN, sample_s: float
     # WHY minimum-jerk timing: the tangential start and stop are smooth, so the force loop is not kicked
     blend = 10 * w**3 - 15 * w**4 + 6 * w**5
     positions = start + blend[:, None] * (end - start)
-    quat_wxyz = _mat_to_quat(rotation)
+    if dwell_s > 0.0:
+        t = np.concatenate([[0.0], t + dwell_s])
+        positions = np.vstack([start, positions])
+    quat_wxyz = _mat_to_quat(scene.tool_rotation)
     quat_xyzw = np.array([quat_wxyz[1], quat_wxyz[2], quat_wxyz[3], quat_wxyz[0]])
-    return PoseTrajectory(t=t, positions=positions, orientations=np.tile(quat_xyzw, (steps, 1)))
+    return PoseTrajectory(t=t, positions=positions, orientations=np.tile(quat_xyzw, (len(t), 1)))
 
 
-def default_config(scene: SurfaceScene, model: Any, **overrides: Any) -> SurfaceFollowingConfig:
-    detector = StepDetectorConfig(force_n=scene.force_n, tip_extent_m=TIP_HALF_LENGTH_X_M)
-    base = SurfaceFollowingConfig(
-        kinematics=SceneKinematics(model), feedforward=SceneGravity(model), force_n=scene.force_n,
-        detector=detector,
-    )
+def admittance_config(scene: SurfaceScene, model: Any, **overrides: Any) -> CartesianAdmittanceConfig:
+    """The general controller's config on this scene's arm: its kinematics and gravity, the scene's set force."""
+    base = CartesianAdmittanceConfig(kinematics=SceneKinematics(model), feedforward=SceneGravity(model),
+                                     force_n=scene.force_n)
     return replace(base, **overrides) if overrides else base
+
+
+def press_and_slide(scene: SurfaceScene, model: Any, **overrides: Any) -> CartesianAdmittanceController:
+    """The controller alone (no skill): the slide path in time with force along the scene's normal from the start, a
+    2 s dwell to land first. Its approach is the admittance itself (no force yet: it moves in at force / D)."""
+    config = admittance_config(scene, model, force_axis=tuple(scene.n), **overrides)
+    return CartesianAdmittanceController(slide_path(scene, dwell_s=2.0), config, joint_names=UR5E_JOINTS)
+
+
+def ik_feasible(model: Any, scene: SurfaceScene, tolerance_m: float = 1e-5) -> tuple[bool, str]:
+    """Whether the UR5e reaches the slide's start and end (lifted) at the scene's tool orientation within joint limits,
+    and why not."""
+    reasons = []
+    for label, point in (("start", scene.start), ("end", scene.end)):
+        target = np.asarray(point, float) + scene.n * scene.approach_height_m
+        q = solve_ik(model, target, scene.tool_rotation)
+        p, r, _ = SceneKinematics(model)(q)
+        miss = float(np.linalg.norm(p - target)) + 0.1 * float(np.linalg.norm(rotvec(scene.tool_rotation @ r.T)))
+        lo, hi = model.jnt_range[:6, 0], model.jnt_range[:6, 1]
+        if miss > tolerance_m:
+            reasons.append(f"{label}: no IK solution at that orientation (best misses by {miss * 1e3:.1f} mm-equiv)")
+        elif np.any(q < lo) or np.any(q > hi):
+            reasons.append(f"{label}: the solution is outside a joint range")
+    return (not reasons), "; ".join(reasons)
 
 
 @dataclass
@@ -524,31 +650,29 @@ class SurfaceLog:
     events: list[Any]
     status: str
     message: str
-    config: SurfaceFollowingConfig
     frames: list[np.ndarray] = field(default_factory=list)
     frame_t: list[float] = field(default_factory=list)
 
 
-def run_surface(scene: SurfaceScene, *, seed: int = 0, visuals: bool = False, render: tuple[int, int] | None = None,
-                fps: float = 30.0, config_overrides: dict[str, Any] | None = None,
-                duration_s: float | None = None, on_frame: Any = None) -> SurfaceLog:
-    """Run the surface-following controller on `scene` through the UR5e board loop at the RTDE rate.
+def run_surface(scene: SurfaceScene, *, driver_factory: Any = None, seed: int = 0, visuals: bool = False,
+                render: tuple[int, int] | None = None, fps: float = 30.0, max_duration_s: float = 40.0,
+                on_frame: Any = None) -> SurfaceLog:
+    """Run a driver on `scene` through the UR5e board loop at the RTDE rate, until it is no longer running plus the
+    scene's hold time (or `max_duration_s`).
 
-    `render=(width, height)` records frames at `fps` of the real simulation (offscreen, MUJOCO_GL=egl), kept in the
-    log, or handed to `on_frame(image, t)` instead (a long video does not have to fit in memory)."""
+    `driver_factory(scene, model) -> driver`; a driver has `observe_wrench(wrench)`, `tick(state, dt) -> (command, _)`,
+    `status`, `message`, and optionally `diagnostics()` (numbers are logged per tick) and `events`. Default: the
+    controller alone, `press_and_slide`. `render=(width, height)` records frames at `fps` of the real simulation
+    (offscreen, MUJOCO_GL=egl), kept in the log or handed to `on_frame(image, t)`."""
     import mujoco
 
     plant = SurfacePlant(scene, visuals=visuals, seed=seed)
     model = plant._factory(0.0, UR5E_TRUTH)
-    path = slide_path(scene)
-    start_q = solve_ik(model, path.positions[0])
-    config = default_config(scene, model, **(config_overrides or {}))
-    approach_s = scene.approach_height_m / config.approach_speed_m_s + 0.3
-    if duration_s is None:
-        duration_s = config.tare_s + approach_s + float(path.t[-1]) + scene.hold_after_s + 0.8
+    start = np.asarray(scene.start, float) + scene.n * scene.approach_height_m
+    start_q = solve_ik(model, start, scene.tool_rotation)
+    driver = (driver_factory or press_and_slide)(scene, model)
     timing = RTDE_TIMING
-    plant.reset(Scene(start_q=tuple(float(v) for v in start_q)), seed, timing=timing, duration_s=duration_s)
-    controller = SurfaceFollowingController(path, config, joint_names=UR5E_JOINTS)
+    plant.reset(Scene(start_q=tuple(float(v) for v in start_q)), seed, timing=timing, duration_s=max_duration_s + 1.0)
     renderer = camera = None
     if render is not None:
         renderer = mujoco.Renderer(plant.model, render[1], render[0])
@@ -557,34 +681,34 @@ def run_surface(scene: SurfaceScene, *, seed: int = 0, visuals: bool = False, re
         camera.lookat[:] = (cx, cy, cz)
         camera.distance, camera.azimuth, camera.elevation = distance, azimuth, elevation
     period = timing.period_s
-    names = ("t", "force_n", "force_raw_n", "height_m", "height_cmd_m", "s_m", "surface_fit_m", "residual_m", "slope",
-             "phase", "contact_truth_n", "tip_x", "tip_y", "tip_z", "true_surface_z")
-    rows: dict[str, list[float]] = {name: [] for name in names}
+    rows: dict[str, list[float]] = {}
     frames: list[np.ndarray] = []
     frame_t: list[float] = []
     next_frame = 0.0
     previous = None
+    stopped_at = None
     try:
-        for k in range(int(duration_s / period)):
+        for k in range(int(max_duration_s / period)):
             wake = k * period
             plant.advance(wake)
             truth_n = plant.contact_truth()
             plant.apply_friction(truth_n)
             state = plant.read()
-            controller.observe_wrench(plant.read_wrench())
+            driver.observe_wrench(plant.read_wrench())
             dt = 0.0 if previous is None else wake - previous
             previous = wake
-            command, _ = controller.tick(state.joint_state(), dt)
+            command, _ = driver.tick(state.joint_state(), dt)
             command = command.replace(header=command.header.replace(stamp=wake), state_stamp=state.header.stamp,
                                       state_seq=state.seq)
             plant.write(command)
-            diag = controller.diagnostics()
             tip = plant.fingertip()
-            true_z = scene.surface_z(float(tip[0]))
-            values = {"t": wake, "contact_truth_n": truth_n, "tip_x": tip[0], "tip_y": tip[1],
-                      "tip_z": tip[2], "true_surface_z": math.nan if true_z is None else true_z}
-            for name in names:
-                rows[name].append(float(values[name]) if name in values else float(diag.get(name, math.nan)))
+            values = {"t": wake, "contact_truth_n": truth_n, "tip_x": tip[0], "tip_y": tip[1], "tip_z": tip[2],
+                      "tip_height_m": float(scene.height(tip)), "tip_s_m": float((tip - np.asarray(scene.start)) @ scene.travel),
+                      "over_surface": float(scene.on_surface(tip)), "running": float(driver.status == "running")}
+            diag = driver.diagnostics() if hasattr(driver, "diagnostics") else {}
+            values.update({key: float(v) for key, v in diag.items() if isinstance(v, (int, float))})
+            for key in set(rows) | set(values):
+                rows.setdefault(key, [math.nan] * k).append(values.get(key, math.nan))
             if renderer is not None and wake + 1e-9 >= next_frame:
                 renderer.update_scene(plant.data, camera)
                 if on_frame is not None:
@@ -593,60 +717,79 @@ def run_surface(scene: SurfaceScene, *, seed: int = 0, visuals: bool = False, re
                     frames.append(renderer.render().copy())
                     frame_t.append(wake)
                 next_frame += 1.0 / fps
+            if driver.status != "running" and stopped_at is None:
+                stopped_at = wake
+            if stopped_at is not None and wake >= stopped_at + scene.hold_after_s:
+                break
     finally:
         if renderer is not None:
             renderer.close()
     arrays = {name: np.asarray(values) for name, values in rows.items()}
-    return SurfaceLog(scene, arrays["t"], arrays, list(controller.events), controller.status, controller.message,
-                      config, frames, frame_t)
+    return SurfaceLog(scene, arrays["t"], arrays, list(getattr(driver, "events", [])), driver.status, driver.message,
+                      frames, frame_t)
 
 
-# ── the metrics and the rungs (the ruler for this box; frozen with tests/test_surface_acceptance.py) ────────────
+# ── the metrics and the rungs (the ruler; frozen with the acceptance tests) ──────────────────────────────────────
+
+
+def _payload(event: Any) -> dict:
+    return event.payload if hasattr(event, "payload") else event
 
 
 def surface_metrics(log: SurfaceLog) -> dict[str, float | int | None]:
-    """What the rungs gate on. The slide window is from 0.3 s after first contact to the path end or the step."""
-    r = log.rows
-    t = log.t
-    phase = r["phase"]
-    follow = phase == PHASES.index("follow")
-    contact_events = [e for e in log.events if e.name == "surface_contact"]
-    steps = [e for e in log.events if e.name == "surface_step"]
+    """What the rungs gate on, from MuJoCo's truth (contact force, the fingertip) and the driver's named events.
+
+    The slide window runs from 0.3 s after the first true contact to the last good contact before a named step, else
+    to when the driver stopped running (or the end)."""
+    r, t, scene = log.rows, log.t, log.scene
+    contact = r["contact_truth_n"] > 0.5
+    steps = [e for e in log.events if getattr(e, "name", None) == "surface_step"]
+    first_step = steps[0] if steps else None
+    final_step = steps[-1] if steps else None
     out: dict[str, float | int | None] = {
-        "contacted": int(bool(contact_events)),
+        "contacted": int(contact.any()),
         "steps_named": len(steps),
         "force_peak_n": float(np.max(r["contact_truth_n"])) if len(t) else None,
         "aborted": int(log.status == "aborted"),
+        "duration_s": float(t[-1]) if len(t) else None,
     }
-    if contact_events:
-        t0 = contact_events[0].time_s + 0.3
-        t1 = steps[0].payload["last_contact_t_s"] if steps else (t[follow][-1] if follow.any() else t0)
-        window = (t >= t0) & (t <= t1) & follow
+    if contact.any():
+        t0 = float(t[np.argmax(contact)]) + 0.3
+        if first_step is not None:
+            t1 = float(_payload(first_step)["last_contact_t_s"])
+        else:
+            stopped = np.flatnonzero(r["running"] < 0.5)
+            t1 = float(t[stopped[0]]) if len(stopped) else float(t[-1])
+        window = (t >= t0) & (t <= t1)
         truth = r["contact_truth_n"][window]
         out["slide_s"] = float(t1 - t0)
         out["contact_fraction_pct"] = float(100.0 * np.mean(truth > 0.5)) if truth.size else None
-        out["force_rms_error_n"] = float(np.sqrt(np.mean((truth - log.scene.force_n) ** 2))) if truth.size else None
+        out["force_rms_error_n"] = float(np.sqrt(np.mean((truth - scene.force_n) ** 2))) if truth.size else None
         out["force_mean_n"] = float(np.mean(truth)) if truth.size else None
-        out["slide_distance_mm"] = float(1e3 * (np.ptp(r["tip_x"][window]))) if truth.size else None
-    if steps:
-        p = steps[0].payload
-        edge_x = float(p["edge_xyz_m"][0])
-        out["edge_x_mm"] = 1e3 * edge_x
-        if log.scene.true_edge_x is not None:
-            out["edge_error_mm"] = 1e3 * abs(edge_x - log.scene.true_edge_x)
-        after = t >= p["last_contact_t_s"]
-        surface = p["surface_height_m"]
-        # how far the fingertip went below the surface it was on, after it left it (the bounded drop)
-        out["drop_below_surface_mm"] = float(1e3 * max(0.0, surface - np.min(r["tip_z"][after])))
+        out["slide_distance_mm"] = float(1e3 * np.ptp(r["tip_s_m"][window])) if truth.size else None
+    if final_step is not None:
+        p = _payload(final_step)
+        edge = np.asarray(p["edge_xyz_m"], float)
+        out["edge_s_mm"] = float(1e3 * (edge - np.asarray(scene.start)) @ scene.travel)
+        out["edge_x_mm"] = float(1e3 * edge[0])
+        if scene.edge_point is not None:
+            out["edge_error_mm"] = float(1e3 * abs((edge - np.asarray(scene.edge_point)) @ scene.travel))
+        after = t >= float(_payload(first_step)["last_contact_t_s"])
+        # how far the fingertip went below the plane it left, after it left it (the bounded drop)
+        out["drop_below_surface_mm"] = float(1e3 * max(0.0, -np.min(r["tip_height_m"][after])))
         out["step_kind"] = p["kind"]
-        out["detect_delay_s"] = float(steps[0].time_s - p["last_contact_t_s"])
+        out["detect_delay_s"] = float(first_step.time_s - float(_payload(first_step)["last_contact_t_s"]))
+    if first_step is not None and first_step is not final_step:
+        first = np.asarray(_payload(first_step)["edge_xyz_m"], float)
+        if scene.edge_point is not None:
+            out["first_edge_error_mm"] = float(1e3 * abs((first - np.asarray(scene.edge_point)) @ scene.travel))
     return out
 
 
 @dataclass(frozen=True)
 class SurfaceRung:
-    """One surface-following rung: a scene and its gates (CONTRACT amendment 6). Frozen 2026-12-01 before tuning;
-    a controller that fails one is a finding, never a reason to move the number."""
+    """One rung: a scene and its gates. Frozen before tuning; a driver that fails one is a finding, never a reason to
+    move the number."""
 
     id: str
     scene: str
@@ -657,39 +800,36 @@ class SurfaceRung:
         return SCENES[self.scene].title
 
 
-def _surface_rungs() -> tuple[SurfaceRung, ...]:
+def keeps_contact_gates() -> tuple[Any, ...]:
     from robot_controllers.bench.types import Gate
 
-    keeps_contact = (
+    return (
         Gate("contact_fraction_pct", ">=", 99.0, "the tool left the surface while it should have been sliding on it"),
         Gate("force_peak_n", "<=", 25.0, "an impact or a press well above the 10 N set force"),
         Gate("aborted", "==", 0, "the force limit tripped"),
     )
+
+
+def _controller_rungs() -> tuple[SurfaceRung, ...]:
+    from robot_controllers.bench.types import Gate
+
+    # SF1's gates (frozen 2026-12-01), now on the controller alone: it holds the set force while the path slides it
     return (
-        SurfaceRung("SF1.TableSlide", "table_slide", keeps_contact + (
+        SurfaceRung("AC1.PressAndSlide", "table_slide", keeps_contact_gates() + (
             Gate("force_rms_error_n", "<=", 3.0, "the normal force wandered off its 10 N set point"),
             Gate("slide_distance_mm", ">=", 240.0, "it did not slide the 250 mm path"),
-            Gate("steps_named", "==", 0, "it named a step on a flat belt"),
         )),
-        SurfaceRung("SF2.TableEdge", "table_edge", keeps_contact + (
-            Gate("steps_named", "==", 1, "it slid off the table without naming the step"),
-            Gate("edge_error_mm", "<=", 5.0, "the named edge is not where the table ends"),
-            Gate("drop_below_surface_mm", "<=", 8.0, "it chased the surface down past the bounded drop"),
-        )),
-        SurfaceRung("SF3.ColumnEdge", "column_edge", keeps_contact + (
-            Gate("steps_named", "==", 1, "it slid off the column without naming the step"),
-            Gate("edge_error_mm", "<=", 5.0, "the named edge is not where the column ends"),
-            Gate("drop_below_surface_mm", "<=", 8.0, "it chased the surface down past the bounded drop"),
-        )),
-        SurfaceRung("SF4.GentleSlope", "slope", keeps_contact + (
-            Gate("force_rms_error_n", "<=", 3.0, "the normal force wandered off its set point on the ramp"),
-            Gate("slide_distance_mm", ">=", 240.0, "it did not slide the ramp"),
-            Gate("steps_named", "==", 0, "a smooth 4° ramp was named a step (false positive)"),
+        # WHY vertical_wall_slide (fixed 2026-12-01 at the rung's first run, before any tuning): it was first defined on
+        # vertical_wall, whose path runs past the wall's edge, so the controller alone (which has no step logic, by
+        # design) left the wall and the contact gate measured the scene, not the controller (65 % contact)
+        SurfaceRung("AC2.WallPressAndSlide", "vertical_wall_slide", keeps_contact_gates() + (
+            Gate("force_rms_error_n", "<=", 3.0, "the sideways force wandered off its 10 N set point"),
+            Gate("slide_distance_mm", ">=", 120.0, "it did not slide 140 mm along the wall"),
         )),
     )
 
 
-SURFACE_RUNGS: tuple[SurfaceRung, ...] = _surface_rungs()
+CONTROLLER_RUNGS: tuple[SurfaceRung, ...] = _controller_rungs()
 
 
 def judge_rung(rung: SurfaceRung, metrics: dict[str, Any]) -> list[Any]:

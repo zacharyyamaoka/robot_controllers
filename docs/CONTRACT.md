@@ -923,3 +923,26 @@ table edge, column edge) and a continuous-sweep belt calibration compared with t
    the planar belt. Scenes `table_slide`, `table_edge`, `column_edge`, `slope`; rungs `SURFACE_RUNGS`
    (SF1.TableSlide, SF2.TableEdge, SF3.ColumnEdge, SF4.GentleSlope) with their gates, frozen with
    `tests/test_surface_acceptance.py` before tuning. Not in `ladder()`: the bench's host loop is JointTrajectory-shaped.
+
+
+## Amendment 7 (2026-12-01: the force controller and the follow-surface skill, split; replaces amendment 6 §1 and §3)
+
+Zach, 2026-12-01: *"the impedance/admittance force controller is a separate, general thing many tasks can use; follow
+surface is one particular skill that uses it in a particular way."*
+
+1. **`force_admittance_controller`** (`controllers/cartesian_admittance.py`, `CartesianAdmittanceController`), box
+   `PoseTrajectory → ServoCommand`, replaces `surface_following_controller` (removed; its last commit is `82bc2e6`). The
+   law only: position on every axis but one; along the force axis (any unit direction, world) the commanded coordinate
+   moves at (f − f_set)/D plus the reference velocity's component, clipped, with an optional floor. No approach phases,
+   paths, surfaces or steps. Two faces: `tick(state, dt)` follows its PoseTrajectory in time with
+   `config.force_axis` / `config.force_n`; `command(state, dt, AdmittanceSetpoint)` is driven by a skill per tick.
+   `observe_wrench` (amendment 6 §2) is unchanged. (The name `cartesian_admittance_controller` stays the planned
+   JointTrajectory-box entry.)
+2. **The step detector and everything surface-specific** (approach, landing, the slide, the bounded drop, the step event,
+   the re-check) moved to robot_skills `skills/contact/follow_surface.py`. robot_skills is layer `outer`, this package
+   `leaf`: the skill imports the controller, never the reverse.
+3. **Bench** (`bench/surface.py`): scenes are planes of any orientation (`plane_scene(about_x, about_y)`, `wall_scene`)
+   with a normal and an edge point; `run_surface(scene, driver_factory=...)` runs any driver (default: the controller
+   alone, `press_and_slide`); metrics come from MuJoCo's truth and the driver's named events. Rungs here are the
+   controller's: `AC1.PressAndSlide` (SF1's gates) and `AC2.WallPressAndSlide`; SF2-SF4 and the angle suite are the
+   skill's (robot_skills tests).

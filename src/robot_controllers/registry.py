@@ -209,22 +209,23 @@ CONTROLLERS: tuple[ControllerSpec, ...] = (
         prior_art=("ros2 motion_primitives_controllers (nearest)", "bam_fivebar_recovery home button"),
     ),
     # ── PoseTrajectory → ServoCommand ─────────────────────────────────────────────────────────────────────
-    # WHY this box (amendment 6): the input is the tool's path; along the surface normal the path only says where
-    # the approach starts, and the force set point replaces it once in contact.
+    # WHY a new name and not the planned `cartesian_admittance_controller` above: that one is a JointTrajectory-box
+    # controller (bend a joint trajectory by a wrench); this one takes a pose path. WHY this box (amendments 6-7): the input is the tool's pose path; along the force axis the path only says where
+    # the motion starts, and the set force replaces it. Surface following itself is a skill (robot_skills follow_surface).
     ControllerSpec(
-        name="surface_following_controller",
-        title="Surface-following force controller",
+        name="force_admittance_controller",
+        title="Force admittance controller (Cartesian)",
         box=POSE_TRAJECTORY,
         runs_on="host",
-        summary="Slides the tool along a surface at a set normal force (admittance on the wrist F/T along the "
-        "normal, position along the path), models the surface as it goes and names a surface step when the "
-        "surface ends, then stops chasing it down.",
-        target="robot_controllers.controllers.surface_following:SurfaceFollowingController",
-        config_target="robot_controllers.controllers.surface_following:SurfaceFollowingConfig",
+        summary="Tracks a tool pose path except along one axis, where it holds a set force read from the wrist F/T "
+        "(admittance: speed = force error / damping) on top of the arm's stiff position servo; a skill can drive it "
+        "setpoint by setpoint.",
+        target="robot_controllers.controllers.cartesian_admittance:CartesianAdmittanceController",
+        config_target="robot_controllers.controllers.cartesian_admittance:CartesianAdmittanceConfig",
         prior_art=(
             "Raibert & Craig 1981 hybrid position/force control",
             "UR force_mode (admittance on a position-controlled arm)",
-            "Villani & De Schutter 2008, Force control (Springer Handbook of Robotics)",
+            "ros2_controllers admittance_controller",
         ),
     ),
     ControllerSpec(

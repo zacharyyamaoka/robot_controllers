@@ -15,9 +15,9 @@ from robot_controllers.bench import surface as S  # noqa: E402
 
 def test_the_surface_is_as_stiff_as_a_belt_cover():
     # bed_level_calibration_agent's worlds hold belts of 25-70 kN/m; press at 10 N without sliding and measure
-    press = dataclasses.replace(S.SCENES["table_slide"], end_xy=(0.331, 0.0), speed_m_s=0.0003)
+    press = dataclasses.replace(S.SCENES["table_slide"], end=(0.331, 0.0, 0.10), speed_m_s=0.0003)
     log = S.run_surface(press)
-    contact = [e for e in log.events if e.name == "surface_contact"][0].time_s
+    contact = float(log.t[np.argmax(log.rows["contact_truth_n"] > 0.5)])
     window = (log.t > contact + 0.8) & (log.t < contact + 2.8)
     force = log.rows["contact_truth_n"][window].mean()
     penetration = 0.10 - log.rows["tip_z"][window].mean()

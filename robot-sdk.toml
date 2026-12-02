@@ -5,8 +5,8 @@ schema = "robot-sdk-declaration/1"
 role = "library"
 layer = "leaf"
 one_line = "Feed-forward/feedback controllers as black boxes plus a Layout"
-summary = "Controllers as black boxes: a robot_msgs message in, a `ServoCommand` out, `controller.tick(state, dt)`. Joint trajectory controller (Python and C++), joint impedance, force-controlled surface following with surface-step detection. Each benchmarked on a ladder of rungs (free motion, fast motion, impacts, pushes, replanning, host stalls) for performance and cost."
-use_when = "Tracking a trajectory, impedance or compliance, sliding along a surface at a set force (scrubbing, touch-off sweeps, finding an edge), choosing a controller, host vs board control."
+summary = "Controllers as black boxes: a robot_msgs message in, a `ServoCommand` out, `controller.tick(state, dt)`. Joint trajectory controller (Python and C++), joint impedance, a Cartesian force admittance controller (set force along any axis, position on the rest). Each benchmarked on a ladder of rungs (free motion, fast motion, impacts, pushes, replanning, host stalls) for performance and cost."
+use_when = "Tracking a trajectory, impedance or compliance, holding a set force along an axis while moving (pressing, scrubbing; the follow_surface skill in robot_skills builds on it), choosing a controller, host vs board control."
 
 # Where to read more. github and pypi are required; the rest are what this package has.
 [links]
@@ -80,13 +80,13 @@ symbols = [
 [[consumes]]
 type = "robot_msgs.trajectory.PoseTrajectory"
 symbols = [
-  "robot_controllers.controllers.surface_following.SurfaceFollowingController",
+  "robot_controllers.controllers.cartesian_admittance.CartesianAdmittanceController",
 ]
 
 [[consumes]]
 type = "robot_msgs.geometry.Wrench"
 symbols = [
-  "robot_controllers.controllers.surface_following.SurfaceFollowingController.observe_wrench",
+  "robot_controllers.controllers.cartesian_admittance.CartesianAdmittanceController.observe_wrench",
 ]
 
 [[produces]]
@@ -131,5 +131,5 @@ symbol = "robot_controllers.controllers.branching_jtc.BranchingJointTrajectoryCo
 
 [[boxes]]
 place = "mind.controllers"
-name = "Surface-following force controller (set normal force, surface step event)"
-symbol = "robot_controllers.controllers.surface_following.SurfaceFollowingController"
+name = "Force admittance controller (a set force along one axis, position on the rest)"
+symbol = "robot_controllers.controllers.cartesian_admittance.CartesianAdmittanceController"
