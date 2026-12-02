@@ -674,8 +674,12 @@ def build_ledger(stream: Path, *, run_id: str, wall_s: float | None, dropped: Se
         "generated": {"run_id": run_id, "wall_s": wall_s, "episodes": sum(1 for r in rows if "error" not in r),
                       "groups_failed": sum(1 for r in rows if "error" in r), **(extra or {})},
         "definition": definition(),
-        "legs": {"dataset_total": total, "replayed": len(legs), "dropped": list(dropped),
-                 "by_group": {kind: sum(1 for leg in legs if leg.kind == kind) for kind in GROUPS}},
+        # WHY counted from the rows (Codex audit, 2026-12-02): a stage that replays 5 legs was labelled with the whole
+        # file's 129, because `legs` is the inventory the CLI passes in, not what this ledger's rows cover
+        "legs": {"dataset_total": total, "in_file": len(legs),
+                 "replayed": len({row["leg"] for row in rows if "error" not in row}), "dropped": list(dropped),
+                 "by_group": {kind: len({row["leg"] for row in rows if "error" not in row and row.get("kind") == kind})
+                              for kind in GROUPS}},
         "rows": rows,
         "summary": summarize(rows, legs),
     })

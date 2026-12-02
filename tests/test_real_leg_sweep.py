@@ -129,3 +129,15 @@ def test_the_leg_file_is_the_run_folders_command_in_float32():
         np.testing.assert_allclose(kept.t, fresh.t, atol=1e-6)
         np.testing.assert_allclose(kept.q, fresh.q, atol=5e-7)
         assert kept.kind == fresh.kind and kept.real == fresh.real
+
+
+def test_a_ledger_counts_the_legs_its_rows_replayed_not_the_file_inventory():
+    """Codex audit, 2026-12-02: the middle rung replays 5 legs, and its ledger said 129 (the leg file's count)."""
+    import json
+    from pathlib import Path
+
+    ledger = json.loads((Path(__file__).resolve().parents[1] / "results/real_leg_sweep/results.middle.json").read_text())
+    replayed = {row["leg"] for row in ledger["rows"] if "error" not in row}
+    assert ledger["legs"]["replayed"] == len(replayed) == 5
+    assert ledger["legs"]["in_file"] == 129 >= ledger["legs"]["replayed"]
+    assert sum(ledger["legs"]["by_group"].values()) == len(replayed)
