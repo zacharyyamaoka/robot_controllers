@@ -422,7 +422,7 @@ def test_the_call_log_is_the_same_in_both_languages(part, tmp_path):
     assert counts.get("tick", 0) >= 1000, counts
     difference = compare(python_log, cpp_log)
     assert difference is None, (
-        f"{part}: line {difference.line_number}: {difference.verdict}\n"
+        f"{part}: line {difference.line_number_a} of python, {difference.line_number_b} of cpp: {difference.verdict}\n"
         f"python: {difference.line_a}\ncpp:    {difference.line_b}"
     )
 
