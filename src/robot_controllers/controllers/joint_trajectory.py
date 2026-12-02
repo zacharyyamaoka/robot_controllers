@@ -317,6 +317,45 @@ class _Pending:
     name: str
 
 
+@dataclass(frozen=True, eq=False)
+class Prediction:
+    """What the controller will command, frozen at one instant: `predicted_state(at_s)` answers bit for bit what the
+    controller's own `predicted_state(at_s)` answered at that instant, however the controller moves on after it.
+
+    WHY (Zach, 2026-12-02, the two-loop split: the planning loop is "higher up on the stack, and it may not be running
+    at 100 hertz"; dispatcher ruling R21): `predicted_state` reads the pending trajectory, the hold, the sampler and
+    the fade, which `tick` and `submit` replace. The control loop takes ONE prediction per period and hands it to
+    the planning loop, which may ask it from another thread at any time. Every value it holds is immutable: the
+    samplers and fades are never changed after they are built, and the hold is a read-only copy.
+    """
+
+    _clock_s: float
+    _pending: _Pending | None
+    _sampler: TrajectorySampler
+    _fade: Fade | None
+    _hold_position: np.ndarray | None
+    _blend_s: float
+
+    def predicted_state(self, at_s: float) -> PredictedState:
+        """`JointTrajectoryController.predicted_state` as it stood when this was taken (same code, same values)."""
+        at_s = float(at_s)
+        pending = self._pending
+        if pending is not None:
+            switch_s = self._clock_s if pending.at_s is None else pending.at_s
+            if at_s >= switch_s:
+                return _predicted(pending.sampler, self._fade_from(switch_s), at_s - switch_s)
+        if self._hold_position is not None:
+            rest = np.zeros(len(self._hold_position))
+            return PredictedState(np.array(self._hold_position), rest, rest.copy())
+        return _predicted(self._sampler, self._fade, at_s)
+
+    def _fade_from(self, switch_s: float) -> Fade | None:
+        # JointTrajectoryController._fade_from, on the frozen values
+        if self._blend_s <= 0.0 or self._hold_position is not None:
+            return None
+        return fade_from(self._sampler, self._fade, switch_s, self._blend_s)
+
+
 class JointTrajectoryController(_TrajectoryStreamer):
     """Time-driven joint trajectory controller (ros2_control's JTC law, without its splines).
 
@@ -439,6 +478,16 @@ class JointTrajectoryController(_TrajectoryStreamer):
             rest = np.zeros(len(self._names))
             return PredictedState(np.array(self._hold.position), rest, rest.copy())
         return _predicted(self._sampler, self._fade, at_s)
+
+    def prediction(self) -> Prediction:
+        """`predicted_state` frozen at this instant: a value another thread may ask at any time, which later ticks
+        and submits never change (`Prediction`). Additive (dispatcher ruling R21, 2026-12-02); the controller is
+        unchanged by it."""
+        hold = None
+        if self._hold is not None:
+            hold = np.array(self._hold.position, dtype=np.float64)
+            hold.setflags(write=False)
+        return Prediction(self._clock.time, self._pending, self._sampler, self._fade, hold, self.config.blend_s)
 
     # --- status for the layer above ----------------------------------------------------------------
 
