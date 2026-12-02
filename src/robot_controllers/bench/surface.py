@@ -639,7 +639,32 @@ def ik_feasible(model: Any, scene: SurfaceScene, tolerance_m: float = 1e-5) -> t
             reasons.append(f"{label}: no IK solution at that orientation (best misses by {miss * 1e3:.1f} mm-equiv)")
         elif np.any(q < lo) or np.any(q > hi):
             reasons.append(f"{label}: the solution is outside a joint range")
+        else:
+            hit = arm_hits_scene(model, q)
+            if hit:
+                reasons.append(f"{label}: the arm passes through the {hit} (the arm's links have no contacts in this sim)")
     return (not reasons), "; ".join(reasons)
+
+
+def arm_hits_scene(model: Any, q: np.ndarray, clearance_m: float = 0.0) -> str | None:
+    """The name of a scene block an arm link (the vendored capsules) or the gripper's pad blocks intersect at q, or None.
+    WHY a check of our own: the arm's geoms do not collide in this sim, so an unreachable-without-crashing plane would
+    otherwise run as if the arm passed through it."""
+    import mujoco
+
+    data = mujoco.MjData(model)
+    data.qpos[:] = q
+    mujoco.mj_forward(model, data)
+    tip = model.geom("tip").id
+    arm = [g for g in range(model.ngeom) if model.geom_bodyid[g] != 0 and g != tip
+           and model.geom_type[g] != mujoco.mjtGeom.mjGEOM_MESH]
+    scene = [g for g in range(model.ngeom) if model.geom_bodyid[g] == 0 and model.geom_conaffinity[g]]
+    fromto = np.zeros(6)
+    for b in scene:
+        for g in arm:
+            if mujoco.mj_geomDistance(model, data, g, b, 0.05, fromto) < clearance_m:
+                return model.geom(b).name
+    return None
 
 
 @dataclass
