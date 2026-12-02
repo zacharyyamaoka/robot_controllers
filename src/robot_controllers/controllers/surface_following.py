@@ -216,8 +216,10 @@ class SurfaceFollowingConfig:
     contact_force_n: float = param(3.0, "N", "Force that counts as first contact on the approach.")
     approach_speed_m_s: float = param(0.02, "m/s", "Descent speed along -normal until first contact.")
     approach_accel_m_s2: float = param(0.2, "m/s²", "Ramp of the approach and the lifts.")
+    # WHY 800: on the UR5e bench the 10 N slide's force RMS error is 2.4 N at 3000, 1.0 N at 800 and 0.7 N at 400,
+    # and 800 holds the same on a 3x stiffer and a 2x softer surface (sweep 2026-12-01): half the fastest tried
     admittance_damping_n_s_m: float = param(
-        3000.0, "N·s/m", "D: normal speed = force error / D. Lower is faster and less stable on a stiff surface."
+        800.0, "N·s/m", "D: normal speed = force error / D. Lower is faster and less stable on a stiff surface."
     )
     search_speed_m_s: float = param(0.01, "m/s", "Most the normal reference may descend per second while following.")
     lift_speed_m_s: float = param(0.03, "m/s", "Most the normal reference may rise per second.")

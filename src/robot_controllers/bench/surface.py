@@ -68,7 +68,7 @@ TIP_RADIUS_M = 0.006  # the rounded silicone tip across both closed pads
 TIP_HALF_LENGTH_X_M = 0.0  # a round tip leaves an edge when its centre passes it
 # tool pointing straight down, finger-separation axis along world x
 DOWN = np.array([[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]])
-SURFACE_SOLREF = (0.04, 1.0)  # a belt cover of ~40 kN/m at 10 N with this arm (tests/test_surface.py measures it)
+SURFACE_SOLREF = (0.04, 1.0)  # a belt cover of 25-70 kN/m at 10 N with this arm (tests/test_surface_bench.py measures it)
 # WHY the plant's own Coulomb law and frictionless MuJoCo contacts (as CONTRACT amendment 1.5 did for the planar
 # belt): MuJoCo's soft friction on a stiffly held, sliding tool chattered it off the surface (contact 55-87 % of a
 # 10 N slide at mu 0.2-0.4, 0 Hz-130 Hz, measured 2026-12-01); with mu 0 it held 100 %.
