@@ -161,12 +161,12 @@ def test_every_row_of_robot_controllers_counts():
 
 @pytest.mark.parametrize("strict", [False, True], ids=["mixed", "strict"])
 @pytest.mark.parametrize(
-    "slot, reference, twin",
+    "part, reference, twin",
     [("jtc", JointTrajectoryController, JTC_TWIN), ("branching", BranchingJointTrajectoryController, BRANCHING_TWIN)],
 )
-def test_asked_cpp_chooses_the_twin(slot, reference, twin, strict):
+def test_asked_cpp_chooses_the_twin(part, reference, twin, strict):
     language = language_module()
-    choice = language.Language("cpp", strict=strict).choose(slot, reference)
+    choice = language.Language("cpp", strict=strict).choose(part, reference)
     assert (choice.language, choice.target) == ("cpp", twin), choice.why
     assert choice.parity, choice
     assert all(Path(file).name.startswith("test_cpp_parity") for file in choice.parity), choice.parity
@@ -181,7 +181,7 @@ def test_asked_cpp_builds_the_jtc_twin_and_it_ticks(strict):
     command, _ = controller.tick(at_rest(trajectory), 0.01)
     assert np.all(np.isfinite(command.position)) and len(command.position) == len(JOINTS)
     row = language.rows()[0]
-    assert (row["slot"], row["asked"], row["ran"], row["target"]) == ("jtc", "cpp", "cpp", JTC_TWIN)
+    assert (row["part"], row["asked"], row["ran"], row["target"]) == ("jtc", "cpp", "cpp", JTC_TWIN)
 
 
 @pytest.mark.parametrize("strict", [False, True], ids=["mixed", "strict"])
@@ -194,7 +194,7 @@ def test_asked_cpp_builds_the_branching_twin_and_it_ticks(strict):
     assert np.all(np.isfinite(command.position)) and len(command.position) == len(JOINTS)
     assert controller.status == "running"
     row = language.rows()[0]
-    assert (row["slot"], row["asked"], row["ran"], row["target"]) == ("branching", "cpp", "cpp", BRANCHING_TWIN)
+    assert (row["part"], row["asked"], row["ran"], row["target"]) == ("branching", "cpp", "cpp", BRANCHING_TWIN)
 
 
 # --- c. asked python: the reference, and nothing of C++ is loaded -------------------------------------------
@@ -254,28 +254,28 @@ CHILD_WITHOUT_CPP = """
     trajectory = swing()
     rest = JointState(name=tuple(trajectory.joint_names), position=np.array(trajectory.positions[0], dtype=float))
     seen = {}
-    for slot, reference, adapter, extra in (
+    for part, reference, adapter, extra in (
         ("jtc", JointTrajectoryController, joint_trajectory_cpp, ()),
         ("branching", BranchingJointTrajectoryController, branching_jtc_cpp, ({},)),
     ):
         config = JointTrajectoryConfig()
         bare = adapter.cpp_available()
         with_arguments = adapter.cpp_available(trajectory, config)
-        choice = Language("cpp").choose(slot, reference)
+        choice = Language("cpp").choose(part, reference)
         mixed = Language("cpp")
-        built = mixed.build(slot, reference, trajectory, config)
+        built = mixed.build(part, reference, trajectory, config)
         built.tick(rest, 0.01, *extra)
         try:
-            Language("cpp", strict=True).choose(slot, reference)
+            Language("cpp", strict=True).choose(part, reference)
             strict = "no exception"
         except NoImplementation as refusal:
             strict = "NoImplementation: " + str(refusal)
         try:
-            Language("cpp", strict=True).build(slot, reference, trajectory, config)
+            Language("cpp", strict=True).build(part, reference, trajectory, config)
             strict_build = "no exception"
         except NoImplementation as refusal:
             strict_build = "NoImplementation"
-        seen[slot] = {
+        seen[part] = {
             "bare": bare,
             "with_arguments": with_arguments,
             "choice": [choice.language, choice.target, choice.why],
@@ -300,17 +300,17 @@ def one_sentence(text: object) -> bool:
 
 
 def check_python_fallback(seen: dict, word: str) -> None:
-    for slot, reference in (("jtc", JTC), ("branching", BRANCHING)):
-        answers = seen[slot]
+    for part, reference in (("jtc", JTC), ("branching", BRANCHING)):
+        answers = seen[part]
         sentence = answers["bare"]
-        assert one_sentence(sentence), f"{slot}: cpp_available() answered {sentence!r}"
-        assert word in sentence.lower(), f"{slot}: {sentence!r} does not say {word!r}"
+        assert one_sentence(sentence), f"{part}: cpp_available() answered {sentence!r}"
+        assert word in sentence.lower(), f"{part}: {sentence!r} does not say {word!r}"
         assert answers["with_arguments"] == sentence, answers
         assert answers["choice"] == ["python", reference, sentence], answers["choice"]
         assert answers["built"] == reference
         assert answers["row"] == ["python", sentence]
         assert answers["strict"].startswith("NoImplementation: "), answers["strict"]
-        assert slot in answers["strict"] and sentence in answers["strict"], answers["strict"]
+        assert part in answers["strict"] and sentence in answers["strict"], answers["strict"]
         assert answers["strict_build"] == "NoImplementation"
 
 
@@ -335,18 +335,18 @@ def test_with_a_compiler_that_fails_the_line_falls_back_to_python_with_why(tmp_p
     compiler.chmod(0o755)
     seen = run_child(CHILD_WITHOUT_CPP, child_environment(cache, CXX=str(compiler)))
     check_python_fallback(seen, "fail")
-    for slot in ("jtc", "branching"):
-        assert "this compiler is broken on purpose" in seen[slot]["bare"], seen[slot]["bare"]
+    for part in ("jtc", "branching"):
+        assert "this compiler is broken on purpose" in seen[part]["bare"], seen[part]["bare"]
 
 
 @pytest.mark.parametrize(
-    "slot, reference, module",
+    "part, reference, module",
     [
         ("jtc", JointTrajectoryController, "robot_controllers.controllers.joint_trajectory_cpp"),
         ("branching", BranchingJointTrajectoryController, "robot_controllers.controllers.branching_jtc_cpp"),
     ],
 )
-def test_more_than_64_joints_falls_back_to_python_with_why(slot, reference, module):
+def test_more_than_64_joints_falls_back_to_python_with_why(part, reference, module):
     language = language_module()
     adapter = importlib.import_module(module)
     trajectory = wide_trajectory(65)
@@ -354,30 +354,30 @@ def test_more_than_64_joints_falls_back_to_python_with_why(slot, reference, modu
     assert one_sentence(sentence) and "64" in sentence, sentence
     assert adapter.cpp_available(wide_trajectory(64), JointTrajectoryConfig()) == ""
     line = language.Language("cpp")
-    controller = line.build(slot, reference, trajectory, JointTrajectoryConfig())
+    controller = line.build(part, reference, trajectory, JointTrajectoryConfig())
     assert type(controller) is reference
     assert line.rows()[0]["why"] == sentence
     with pytest.raises(language.NoImplementation):
-        language.Language("cpp", strict=True).build(slot, reference, trajectory, JointTrajectoryConfig())
+        language.Language("cpp", strict=True).build(part, reference, trajectory, JointTrajectoryConfig())
 
 
 # --- e, f. the call log across languages ---------------------------------------------------------------------
 
 SCENARIOS = {
-    # slot: (reference, its twin, its config, the seeded run, what both sides can be asked between calls)
+    # part: (reference, its twin, its config, the seeded run, what both sides can be asked between calls)
     "jtc": (JointTrajectoryController, JTC_TWIN, jtc_config, jtc_run, JTC_STATE),
     "branching": (BranchingJointTrajectoryController, BRANCHING_TWIN, branching_config, branching_run, BRANCHING_STATE),
 }
 
 
-def logged_run(slot: str, word: str, log: Path, *, nudge_at: int | None = None):
-    """Build `slot` through the line asked `word`, log every call of the seeded scenario, and return the Run."""
+def logged_run(part: str, word: str, log: Path, *, nudge_at: int | None = None):
+    """Build `part` through the line asked `word`, log every call of the seeded scenario, and return the Run."""
     from robot_controllers.controllers.call_log import logged
 
-    reference, _, config, run, state = SCENARIOS[slot]
+    reference, _, config, run, state = SCENARIOS[part]
     language = language_module().Language(word, strict=True)
-    trajectory = swing() if slot == "jtc" else None
-    controller = language.build(slot, reference, trajectory, config())
+    trajectory = swing() if part == "jtc" else None
+    controller = language.build(part, reference, trajectory, config())
     if nudge_at is not None:
         controller = OneUlpOnOneCommand(controller, nudge_at)
     proxy = logged(controller, log, readable_state=state)
@@ -400,19 +400,19 @@ def call_counts(log: Path) -> dict[str, int]:
     return counts
 
 
-@pytest.mark.parametrize("slot", ["jtc", "branching"])
-def test_the_call_log_is_the_same_in_both_languages(slot, tmp_path):
+@pytest.mark.parametrize("part", ["jtc", "branching"])
+def test_the_call_log_is_the_same_in_both_languages(part, tmp_path):
     from robot_controllers.controllers.call_log import compare
 
-    reference, twin, *_ = SCENARIOS[slot]
-    python_log, cpp_log = tmp_path / f"{slot}.python.log", tmp_path / f"{slot}.cpp.log"
-    logged_run(slot, "python", python_log)
-    logged_run(slot, "cpp", cpp_log)
+    reference, twin, *_ = SCENARIOS[part]
+    python_log, cpp_log = tmp_path / f"{part}.python.log", tmp_path / f"{part}.cpp.log"
+    logged_run(part, "python", python_log)
+    logged_run(part, "cpp", cpp_log)
     assert comment_lines(python_log)[0] == f"# implementation: {reference.__module__}:{reference.__qualname__}"
     assert comment_lines(cpp_log)[0] == f"# implementation: {twin}"
     counts = call_counts(python_log)
     # The scenario exercises what the language line has to keep the same, not only tick.
-    if slot == "jtc":
+    if part == "jtc":
         assert counts.get("submit", 0) >= 2 and counts.get("cancel_pending", 0) >= 1, counts
         assert counts.get("predicted_state", 0) >= 1 and counts.get("drain_events", 0) >= 1, counts
     else:
@@ -422,19 +422,19 @@ def test_the_call_log_is_the_same_in_both_languages(slot, tmp_path):
     assert counts.get("tick", 0) >= 1000, counts
     difference = compare(python_log, cpp_log)
     assert difference is None, (
-        f"{slot}: line {difference.line_number}: {difference.verdict}\n"
+        f"{part}: line {difference.line_number}: {difference.verdict}\n"
         f"python: {difference.line_a}\ncpp:    {difference.line_b}"
     )
 
 
-@pytest.mark.parametrize("slot", ["jtc", "branching"])
-def test_the_call_log_reports_a_one_ulp_command_from_the_twin(slot, tmp_path):
+@pytest.mark.parametrize("part", ["jtc", "branching"])
+def test_the_call_log_reports_a_one_ulp_command_from_the_twin(part, tmp_path):
     from robot_controllers.controllers.call_log import compare
 
-    python_log, nudged_log = tmp_path / f"{slot}.python.log", tmp_path / f"{slot}.nudged.log"
-    logged_run(slot, "python", python_log)
-    logged_run(slot, "cpp", nudged_log, nudge_at=ULP_TICK[slot])
+    python_log, nudged_log = tmp_path / f"{part}.python.log", tmp_path / f"{part}.nudged.log"
+    logged_run(part, "python", python_log)
+    logged_run(part, "cpp", nudged_log, nudge_at=ULP_TICK[part])
     difference = compare(python_log, nudged_log)
     assert difference is not None, "a command one ULP off was not seen"
     assert difference.verdict == ANSWERED_DIFFERENTLY, difference
-    assert difference.line_a.startswith(f"tick#{ULP_TICK[slot]}("), difference.line_a
+    assert difference.line_a.startswith(f"tick#{ULP_TICK[part]}("), difference.line_a
