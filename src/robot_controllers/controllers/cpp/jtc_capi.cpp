@@ -135,6 +135,13 @@ int rc_jtc_tick2(void* handle, const double* measured_positions, double dt, doub
          (controller.hold_latched() ? 8 : 0);
 }
 
+// rc_jtc_tick2 with the command written as one block: position at out[0, J), velocity at out[J, 2J),
+// feed-forward at out[2J, 3J). WHY: one pointer marshalled instead of three is most of a ctypes call's cost.
+int rc_jtc_tick3(void* handle, const double* measured_positions, double dt, double* out) {
+  const std::size_t joints = static_cast<Handle*>(handle)->controller.joints();
+  return rc_jtc_tick2(handle, measured_positions, dt, out, out + joints, out + 2 * joints);
+}
+
 // submit: `times` null means the caller found the trajectory bad (`bad_ref` says why). measured_mode is a
 // robot_controllers::MeasuredMode. Returns 1 when accepted; `out` holds the answer either way.
 int rc_jtc_submit(void* handle, long long bad_ref, size_t samples, size_t joints, const double* times,

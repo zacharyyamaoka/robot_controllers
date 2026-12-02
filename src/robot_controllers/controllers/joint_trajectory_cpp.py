@@ -222,6 +222,7 @@ def _declare(library: ctypes.CDLL) -> None:
         ),
         "rc_jtc_set_blend": ([pointer, double], None),
         "rc_jtc_tick2": ([pointer, pointer, double, pointer, pointer, pointer], integer),
+        "rc_jtc_tick3": ([pointer, pointer, double, pointer], integer),
         "rc_jtc_submit": (
             [pointer, longlong, size, size, pointer, pointer, pointer, pointer, pointer, longlong, integer, double,
              longlong, pointer, pointer, pointer, integer, pointer, longlong, longlong,
@@ -294,6 +295,7 @@ class JointTrajectoryControllerCpp:
         self._pending_name = ctypes.c_longlong()
         self._pending_has_at = ctypes.c_int()
         self._pending_at_s = ctypes.c_double()
+        self._tick = self._library.rc_jtc_tick3
         self.status: Status = "running"
         self.message = ""
         self.active_input = 0
@@ -342,6 +344,10 @@ class JointTrajectoryControllerCpp:
         self._tolerance = tolerance
         self._max_effort = template.max_effort
         self._rest = template.velocity
+        # WHY one block reused tick after tick: ServoCommand copies every array it is given (robot_msgs'
+        # frozen_array copies a writeable array), so no command ever aliases it; one pointer is marshalled.
+        self._block = np.empty((3, len(names)))
+        self._block_address = self._block.ctypes.data
         self._hold: ServoCommand | None = None
         self.status = "running"
         self.message = ""
@@ -355,11 +361,7 @@ class JointTrajectoryControllerCpp:
         else:
             self._selector.check(state)
             address = None
-        count = self._count
-        position, velocity, effort = np.empty(count), np.empty(count), np.empty(count)
-        code = self._library.rc_jtc_tick2(
-            self._handle, address, dt, position.ctypes.data, velocity.ctypes.data, effort.ctypes.data
-        )
+        code = self._tick(self._handle, address, dt, self._block_address)
         if code < 0:
             raise ValueError(f"dt must be finite and >= 0 s, got {dt!r}")
         if code & 4:  # switched to the pending trajectory
@@ -368,6 +370,7 @@ class JointTrajectoryControllerCpp:
         if status != self.status or code & 4:
             self.status = status
             self.message = self._message()
+        position, velocity, effort = self._block
         if code & 8:  # the hold latched at the abort: the very same command object every tick
             if self._hold is None:
                 self._hold = ServoCommand(

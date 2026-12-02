@@ -1058,3 +1058,39 @@ its open details are tabled in `tests/test_acceptance_submit_README.md`. Round 2
 at the boundary, an abort dropping the pending trajectory, and the two differences from stock above. The builder's own
 cases (overlapping fades and their bound, the prediction during a fade, aborts and the pending slot) are
 `tests/test_joint_trajectory_submit.py`.
+
+## Amendment 9 (2026-12-02: the C++ twin speaks contract v2; additive)
+
+Zach, 2026-12-02: "For me success here looks like its the same. for the same inputs we get the same outputs, and its
+faster!" Amendment 8 item 8 left the C++ twin on the law of §2; this amendment extends it. `JointTrajectoryControllerCpp`
+now has the whole surface of `JointTrajectoryController`: `submit` (refusals as data, the same `Submission`, the same
+detail text), `cancel_pending`, `predicted_state` (the same `PredictedState`), `time_remaining_s`, `pending`,
+`drain_events` (the same `TrajectoryEvent`s, newest 1024 kept), `active_name` and the opt-in blend bounded at
+`MAX_FADES`. Everything else of amendment 2 holds.
+
+1. **The ruler.** `tests/parity_kit.py` and `tests/test_cpp_parity_submit.py` (committed before the port, `33b1830`,
+   read-only to it) record seeded scenarios on the Python class and replay the very same calls on the twin; after every
+   call the two transcript lines must be equal with every float written by `float.hex()` (types, exceptions and
+   messages included). 259 cases pass, also with `PARITY_TOLERANCE=0` and with `PARITY_PROOF_DIR` set (the proof files
+   byte-identical).
+2. **What lives where.** The C++ law owns every piece of tick-path state: the clock, the active trajectory, the hold, the
+   pending submission, the fade chain and the event backlog (`cpp/include/robot_controllers/joint_trajectory_controller.hpp`).
+   The switching helpers of `controllers/_switching.py` are `switching.hpp` (with `sampling.hpp` under it), so the
+   branching controller's port includes the same code. The ctypes adapter runs only the argument checks that need no
+   controller state, with the Python helpers themselves (`TrajectorySampler`, `per_joint`, `JointSelector`,
+   `check_dt`), so a refusal raises or reads exactly as the Python's; it keeps the trajectory objects alive while the
+   law reads them (by an integer tag) and spells names, messages and event details from the numbers and integer
+   references the law keeps. No allocation, lock or I/O in a C++ tick: a fade chain is at most 4 nodes of fixed
+   capacity, the backlog a ring of 1024.
+3. **The C ABI only grows.** Every v1 symbol keeps its signature and `rc_jtc_abi_version()` stays 1; the v2 functions
+   are added beside them and `rc_jtc_features()` returns 2 (the adapter refuses a library without it). The header's v1
+   calls (`load`, `replace_input`, `tick` and the readers) keep their signatures for the bam_ws moteus controller node;
+   `JointTrajectoryController` grew (the event ring is about 56 KB), so hold it on the heap, not a small RT stack.
+4. **One fix the ruler found.** The path-abort's choice of joint follows numpy's `nan_to_num`, which maps NaN to inf
+   and inf to the largest finite double: a NaN joint outranks an infinite one (the v1 twin tied them).
+5. **Faster where the law is the cost.** Measured on this machine, six joints (2026-12-02, one run; the Python
+   numbers move by 10-20 % between runs): the law alone is about 0.5 us a tick (1.3 us with four fades running)
+   against 14 us for the Python tick. Through the adapter a plain tick is only a little faster (12.6 us against
+   14.4 us), because building the `ServoCommand` (about 9 us, which the Python pays too) and the ctypes call dominate;
+   a submit every tick with four fades costs about 32 us against 178 us, and `predicted_state` 3 us against 7 to 9 us.
+   The whole speed shows when a C++ caller drives the header directly.
