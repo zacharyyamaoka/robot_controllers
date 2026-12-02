@@ -104,7 +104,7 @@ class SurfaceScene:
     true_edge_x: float | None = None  # where the surface ends along x (m), for the step tests
     expect_step: bool = False
     hold_after_s: float = 0.6
-    camera: tuple[float, float, float, float, float, float] = (0.45, 0.0, 0.12, 1.15, 140.0, -22.0)
+    camera: tuple[float, float, float, float, float, float] = (0.47, 0.0, 0.17, 0.85, 105.0, -14.0)
 
     def surface_z(self, x: float) -> float | None:
         """The true top surface z at (x, start y), or None off every surface."""
@@ -188,6 +188,18 @@ def _mat_to_quat(matrix: np.ndarray) -> np.ndarray:
     return quat
 
 
+def _authored_frame(model: Any, geom: int, position: np.ndarray, rotation: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The geom frame as authored, from its compiled frame: MuJoCo re-centres a mesh on its own centroid and moves the
+    compiled geom frame there (mesh_pos / mesh_quat), and re-adding the mesh file would apply that shift twice."""
+    import mujoco
+
+    mesh = int(model.geom_dataid[geom])
+    offset_rotation = np.zeros(9)
+    mujoco.mju_quat2Mat(offset_rotation, model.mesh_quat[mesh])
+    authored = rotation @ offset_rotation.reshape(3, 3).T
+    return position - authored @ model.mesh_pos[mesh], authored
+
+
 def _add_arm_visuals(spec: Any) -> None:
     """The Menagerie UR5e's visual meshes on the vendored bodies (massless, non-colliding)."""
     import mujoco
@@ -203,9 +215,12 @@ def _add_arm_visuals(spec: Any) -> None:
         if mesh_name not in added:
             spec.add_mesh(name=f"ur_{mesh_name}", file=str(folder / "assets" / f"{mesh_name}.obj"))
             added.add(mesh_name)
+        rotation = np.zeros(9)
+        mujoco.mju_quat2Mat(rotation, menagerie.geom_quat[geom])
+        position, authored = _authored_frame(menagerie, geom, menagerie.geom_pos[geom], rotation.reshape(3, 3))
         spec.body(body_name).add_geom(
-            type=mujoco.mjtGeom.mjGEOM_MESH, meshname=f"ur_{mesh_name}", pos=menagerie.geom_pos[geom],
-            quat=menagerie.geom_quat[geom], rgba=_rgba_of(menagerie, geom), contype=0, conaffinity=0, group=2,
+            type=mujoco.mjtGeom.mjGEOM_MESH, meshname=f"ur_{mesh_name}", pos=position,
+            quat=_mat_to_quat(authored), rgba=_rgba_of(menagerie, geom), contype=0, conaffinity=0, group=2,
             mass=0.0, density=0.0,
         )
 
@@ -230,6 +245,7 @@ def closed_gripper_poses() -> list[tuple[str, np.ndarray, np.ndarray, list[float
         position = rotation_base.T @ (data.geom_xpos[geom] - origin)
         if model.geom_group[geom] == 2 and model.geom_type[geom] == mujoco.mjtGeom.mjGEOM_MESH:
             mesh = model.mesh(int(model.geom_dataid[geom])).name
+            position, rotation = _authored_frame(model, geom, position, rotation)
             out.append((f"{mesh}.stl", position, _mat_to_quat(rotation), _rgba_of(model, geom)))
         elif model.geom(geom).name.endswith(("pad1", "pad2")):
             out.append((f"pad:{model.geom(geom).name}", position, _mat_to_quat(rotation), list(model.geom_size[geom])))
@@ -515,10 +531,11 @@ class SurfaceLog:
 
 def run_surface(scene: SurfaceScene, *, seed: int = 0, visuals: bool = False, render: tuple[int, int] | None = None,
                 fps: float = 30.0, config_overrides: dict[str, Any] | None = None,
-                duration_s: float | None = None) -> SurfaceLog:
+                duration_s: float | None = None, on_frame: Any = None) -> SurfaceLog:
     """Run the surface-following controller on `scene` through the UR5e board loop at the RTDE rate.
 
-    `render=(width, height)` records frames at `fps` of the real simulation (offscreen, MUJOCO_GL=egl)."""
+    `render=(width, height)` records frames at `fps` of the real simulation (offscreen, MUJOCO_GL=egl), kept in the
+    log, or handed to `on_frame(image, t)` instead (a long video does not have to fit in memory)."""
     import mujoco
 
     plant = SurfacePlant(scene, visuals=visuals, seed=seed)
@@ -570,8 +587,11 @@ def run_surface(scene: SurfaceScene, *, seed: int = 0, visuals: bool = False, re
                 rows[name].append(float(values[name]) if name in values else float(diag.get(name, math.nan)))
             if renderer is not None and wake + 1e-9 >= next_frame:
                 renderer.update_scene(plant.data, camera)
-                frames.append(renderer.render().copy())
-                frame_t.append(wake)
+                if on_frame is not None:
+                    on_frame(renderer.render(), wake)
+                else:
+                    frames.append(renderer.render().copy())
+                    frame_t.append(wake)
                 next_frame += 1.0 / fps
     finally:
         if renderer is not None:
