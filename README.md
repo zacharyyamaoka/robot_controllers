@@ -17,4 +17,19 @@ jtc = controller("joint_trajectory_controller").build(trajectory)   # a robot_ms
 command, defines = jtc.tick(joint_state, dt)                         # every tick, any thread
 ```
 
+The joint trajectory controller takes its next trajectory ahead of time: `submit(trajectory, at_s=...)` gives it a start
+time on the running trajectory's clock, and the switch happens exactly then, whichever tick notices. The answer is data,
+never an exception.
+
+```python
+start = jtc.predicted_state(jtc.clock_s + 0.25)                      # where it will be commanding in 0.25 s
+answer = jtc.submit(next_trajectory, at_s=jtc.clock_s + 0.25, name="lift")
+answer.accepted, answer.reason                                       # e.g. (False, "discontinuous_position")
+jtc.status, jtc.active_name, jtc.pending, jtc.drain_events()         # what the layer above reads
+```
+
+Config switches, all off by default: `continuity_tol_rad` / `continuity_tol_rad_s` (refuse a start that is off what the
+controller will be commanding at `at_s`), `start_tolerance_rad` (refuse a start that is off the measured state) and
+`blend_s` (cross-fade into the new trajectory). Details: `docs/CONTRACT.md`, amendment 8.
+
 See `docs/CONTRACT.md` for the build contract and `results/` for the latest ladder results.

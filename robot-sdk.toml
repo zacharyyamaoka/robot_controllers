@@ -51,6 +51,7 @@ symbols = [
   "robot_controllers.controllers.layout.LayoutController",
   "robot_controllers.controllers.layout.LayoutController.replace_input",
   "robot_controllers.controllers.joint_trajectory.JointTrajectoryController",
+  "robot_controllers.controllers.joint_trajectory.JointTrajectoryController.submit",
   "robot_controllers.controllers.branching_jtc.BranchingJointTrajectoryController",
   "robot_controllers.controllers.branching_jtc.BranchingJointTrajectoryController.load",
   "robot_controllers.controllers.branching_jtc.BranchingJointTrajectoryController.splice",

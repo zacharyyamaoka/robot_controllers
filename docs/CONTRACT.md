@@ -946,3 +946,91 @@ surface is one particular skill that uses it in a particular way."*
    alone, `press_and_slide`); metrics come from MuJoCo's truth and the driver's named events. Rungs here are the
    controller's: `AC1.PressAndSlide` (SF1's gates) and `AC2.WallPressAndSlide`; SF2-SF4 and the angle suite are the
    skill's (robot_skills tests).
+
+
+## Amendment 8 (2026-12-02: the next trajectory handed over ahead of time, `submit`; additive)
+
+Zach, 2026-12-02 (Daily Note "Improving Pick loops"): *"JTC just blends between Trajectories"*,
+*"send trajectories that will kick in at future points"*, *"turn on a checker so it will reject if too far away"* (the
+note itself spells it "to far"). The controller stays an executor: it is given a trajectory from above, ticks against
+feedback and reports. Which trajectory comes next, and what to do when one is refused or the arm is done, is decided by
+the layer above it (a behaviour tree ticked before it in the same period); the controller holds no plan, guard or
+branch. Reference semantics: ros2_control's joint_trajectory_controller, trajectory replacement
+(<https://control.ros.org/master/doc/ros2_controllers/joint_trajectory_controller/doc/trajectory.html>). All of it is on
+the plain `JointTrajectoryController` (`controllers/joint_trajectory.py`) and additive.
+
+1. **`submit(trajectory, *, at_s=None, name="", measured=None) -> Submission`**, a frozen dataclass
+   `(accepted, reason, detail, at_s, replaced)`. A refused submit changes nothing and never raises. `reason` is `""` when
+   accepted, else one of a closed set: `in_the_past`, `discontinuous_position`, `discontinuous_velocity`,
+   `start_far_from_measured`, `aborted`, `bad_trajectory`; `detail` says it in words (which joint, how far).
+   - `at_s` is a time on the ACTIVE trajectory's clock, the axis `clock_s` reports, at or after `clock_s`. It may lie past
+     the active trajectory's end: the end sample is held at rest until then. A time before the clock, or one that is not
+     finite, is `in_the_past`: the whole trajectory is refused.
+   - `at_s=None` is the next tick, at the trajectory's t = 0, as `replace_input` (bit for bit while `blend_s` is 0).
+   - The trajectory must have the active trajectory's joints in the same order, else `bad_trajectory` (as is `None` or
+     anything that is not a non-empty `JointTrajectory`).
+   - One pending slot: an accepted submit replaces the one waiting (`replaced` names it). `cancel_pending() -> bool`
+     drops it and the active trajectory runs on. `replace_input` drops it too: it was timed on the clock that call
+     restarts.
+2. **Activation is time-exact.** On the tick whose clock crosses `at_s` (within 1e-9 s of round-off) the new trajectory
+   is sampled at `clock - at_s`, not at 0, and `clock_s` becomes that: the new trajectory's own clock, on which later
+   `at_s` values are given. WHY: the layer above may decide on any tick before `at_s` and the switch costs no timing
+   error, so a tree ticking at the controller's own rate loses nothing by sitting above it.
+3. **Checks, each switched on by a config field whose None means off** (error <= tolerance per joint; one value or one
+   per joint): `continuity_tol_rad` and `continuity_tol_rad_s` compare the trajectory's first sample with what the
+   controller will be commanding at `at_s`; `start_tolerance_rad` compares it with the measured state passed as
+   `measured=` (a start from rest; joints selected by name). A submit for the next tick has no instant to compare at, so
+   only the `measured=` check applies to it.
+4. **`predicted_state(at_s) -> PredictedState(position, velocity, acceleration)`** (a named tuple, joints in the
+   trajectory's order): what the controller will command at `at_s` on the active clock as things stand. The active
+   trajectory there, its end sample at rest after it ends, the pending trajectory from its switch time on, a blend mixed
+   in, the hold after an abort. Acceleration is the trajectory's own if it carries one, else the slope of its
+   velocities. A planner plans the next trajectory from it, so the switch is continuous by construction and the checks
+   only confirm it.
+5. **Opt-in blend**: config `blend_s` (default 0.0 = the exact switch of 2). With `blend_s > 0` every submitted
+   trajectory is cross-faded in over `blend_s` with the C2 smoothstep weight w(s) = 10s^3 - 15s^4 + 6s^5, s = tau /
+   blend_s, tau = time since the switch. What was being commanded keeps running underneath (the old trajectory on its own
+   clock, holding its end at rest; a fade still in progress under it too, so switches that overlap never step):
+   q = (1 - w) q_old + w q_new, and the velocity command is its time derivative, (1 - w) v_old + w v_new +
+   dw/dtau (q_new - q_old). Feed-forward effort is faded with the same weight. `done` waits for the fade; the path
+   tolerance watches the blended reference. `replace_input` and the first trajectory after an abort are never blended.
+   The fade also bends a switch that was already continuous, so a caller that plans from `predicted_state` keeps 0.
+6. **Status for the layer above, as data**: `status` (of the active trajectory: `running` / `done` / `aborted`; there is
+   no `idle`, the plain controller is always built with a trajectory), `clock_s`, `time_remaining_s`, `active_name`
+   (`""` unless a submit named it), `pending` (`(name, at_s)` or None) and `drain_events()`: frozen
+   `TrajectoryEvent(kind, name, clock_s, reason, detail)` since the last call, kinds `activated` (the new active one),
+   `replaced` (the pending one dropped), `refused` (the submit refused, with its reason), `done`, `aborted`. An undrained
+   backlog keeps its newest 1024 events.
+7. **Report and wait.** When the active trajectory ends with nothing pending the controller holds its last sample at
+   rest and reports `done`; nothing else happens until the layer above submits. After an abort it holds where the arm was
+   measured: a pending trajectory is dropped (a `refused` event, reason `aborted`), a submit with `at_s` is refused
+   `aborted` (no clock is running to time it on), and a submit with `at_s=None` is accepted, as `replace_input` is.
+8. **The law is unchanged.** With `submit` never called every command is bit for bit what it was (golden digests recorded
+   at `e078b8d`, `tests/test_acceptance_submit_law_unchanged.py`), `replace_input` is unchanged, and a tick costs the same
+   (13.4 us before and after, six joints, this machine). The C++ twin (`JointTrajectoryControllerCpp` and its header) is
+   not extended in this lane: it keeps the law of §2 and has no `submit`; `tests/test_cpp_parity.py` still holds it to
+   the Python law.
+9. **One implementation of the switch.** `controllers/_switching.py` holds the commanded state of a trajectory at a time,
+   its acceleration, the continuity check and the overshoot a tick carries past a switch time.
+   `BranchingJointTrajectoryController.splice` and `submit` both call it, and agree on refusals, predictions and commands
+   bit for bit (`tests/test_acceptance_submit_shared_helpers.py`); the branching controller's own tests are untouched.
+
+Where this differs from the stock controller, on purpose:
+
+- Stock drops a new trajectory's points that lie in the past and runs the rest; here a past `at_s` refuses it whole, as
+  `splice` does. A caller that is late re-plans from a later `predicted_state`.
+- Stock bridges from the old trajectory to the first new point with a spline. Here the caller plans from the predicted
+  state and the controller checks the join; the blend of 5 is the only shaping the controller does.
+- Stock has no check against the measured state; `start_tolerance_rad` follows MoveIt's `allowed_start_tolerance`.
+
+Decided in the build, where the brief left it open:
+
+- **A replacing submit is checked against the active trajectory**, not against the pending one it replaces: with one
+  slot the pending trajectory never runs once the new one is accepted, so the active trajectory (or its hold) is what the
+  arm is on at `at_s`. `predicted_state` still follows the pending one, which is what will run if nothing more is sent.
+- **`status` is the active trajectory's.** It reads `done` while another one waits past its end; `pending` and
+  `active_name` say the rest, so "my trajectory finished" is `active_name == mine and status == "done"`.
+
+Acceptance: `tests/test_acceptance_submit_*.py`, written and committed before the build (`2184117`) and read-only to it;
+its open details are tabled in `tests/test_acceptance_submit_README.md`. The builder's own cases (overlapping fades, the
+prediction during a fade, aborts and the pending slot) are `tests/test_joint_trajectory_submit.py`.
