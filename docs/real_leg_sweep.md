@@ -15,9 +15,13 @@ flown at (1.0 = as flown).
 Nothing here touches hardware: it reads run folders (read-only) and runs the MuJoCo five-bar twin
 (`bam_fivebar` plant) only.
 
-Code: `src/robot_controllers/bench/real_leg_sweep.py`; CLI `robot-controllers legsweep`; ledger
-`results/real_leg_sweep/results.json`; per-episode traces (if any) under
-`/archive/datasets/robot_controllers/real_leg_sweep/<run_id>/`.
+Code: `src/robot_controllers/bench/real_leg_sweep.py`; legs: `data/real_leg_sweep/real_legs_1202.npz` (cut once
+from the run folders by `robot-controllers legsweep --export-legs`, which needs /archive; everything else reads only
+this file); run, from the repo root, middle rung then the full sweep with 2 workers:
+`uv run --frozen --extra test robot-controllers legsweep --stage both --workers 2`. Ledgers
+`results/real_leg_sweep/results.middle.json` and `results/real_leg_sweep/results.json`; the rows stream to
+`results/real_leg_sweep/runs/<run_id>/rows.<stage>.jsonl` (git-ignored; resumable with `--run-id`). No trace
+sidecar. Report: `python docs/build_real_leg_sweep_report.py`.
 
 ## Legs
 
@@ -119,3 +123,8 @@ None after results. One change before any result, after the first load: every on
 "J1 sample missing" rule because `j1.npz` is logged from each move's **second** tick (its first tick has no J1
 sample within 15 ms: 14-17 ms away). Rule added: a leg's leading ticks with no J1 sample take the leg's first
 matched J1 target; a J1 gap anywhere else still drops the leg.
+
+After the middle rung (local, 5 legs × 0.1/1/2; numbers in `results/real_leg_sweep/results.middle.json`), no
+change to the definition. Change of where it runs (dispatcher, 2026-12-02: the workstation ran out of memory and the
+local full run was killed at 50 of 903 groups): the legs are stored in the repo's leg file as float32 (time and the six
+bench joints; within 1 µs and 0.5 µrad of the run folders' float64, checked by a test) so the sweep runs anywhere.

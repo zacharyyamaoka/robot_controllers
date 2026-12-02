@@ -37,7 +37,12 @@ from robot_controllers.registry import JOINT_TRAJECTORY
 SCHEMA = "robot-controllers/real-leg-sweep-1"
 DATASET = Path("/archive/datasets/three_gates/pick_leg_tracking_1202")
 RUNS_ROOT = Path("/archive/datasets/bam_rig/rack_2026-11-10/fivebar_real")
-TRACES_ROOT = Path("/archive/datasets/robot_controllers/real_leg_sweep")
+TRACES_ROOT = Path("/archive/datasets/robot_controllers/real_leg_sweep")  # optional sidecar; off by default
+REPO_ROOT = Path(__file__).resolve().parents[3]
+# WHY a leg file in the repo: the study runs off this machine (cloud lanes; dispatcher 2026-12-02: the workstation is
+# out of memory). The run folders under /archive are read once by `export_leg_file`; everything else reads this.
+LEG_FILE = REPO_ROOT / "data" / "real_leg_sweep" / "real_legs_1202.npz"
+RESULTS_DIR = REPO_ROOT / "results" / "real_leg_sweep"
 NAMED_RUNS: tuple[str, ...] = ("094656", "103814", "175245", "182130")
 GROUPS: tuple[str, ...] = ("park_to_hover", "descent", "lift", "retreat", "to_park", "drop_turn", "ready_transfer")
 FRACTIONS: tuple[float, ...] = (0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0)
@@ -203,6 +208,36 @@ def load_real_legs(dataset: Path = DATASET, root: Path = RUNS_ROOT) -> tuple[lis
             continue
         legs.append(RealLeg(run, entry["move_key"], entry["name"], entry["kind"], t, q, real))
     return legs, dropped
+
+
+def export_leg_file(path: Path = LEG_FILE, dataset: Path = DATASET, root: Path = RUNS_ROOT) -> dict[str, Any]:
+    """Write every replayable leg's command (float32 time and the six bench joints; no measured traces) plus the
+    dataset's per-leg real-arm scalars G-track needs, and the dropped legs, to ONE compressed npz."""
+    legs, dropped = load_real_legs(dataset, root)
+    counts = np.array([len(leg.t) for leg in legs], dtype=np.int32)
+    meta = {"schema": "robot-controllers/real-legs-1", "source": str(dataset / "part1_real_legs.json"),
+            "runs_root": str(root), "dataset_total": len(dataset_legs(dataset)), "dropped": dropped,
+            "conversion": "j1 = J1 target; j2 = Craig J2 - 90 deg; c1 = Craig C1 - 137.45861811322055 deg wrapped "
+                          "into the model range; w = the run's homed map (docs/real_leg_sweep.md)",
+            "legs": [{"run": leg.run, "move_key": leg.move_key, "name": leg.name, "kind": leg.kind, "real": leg.real}
+                     for leg in legs]}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(path, counts=counts,
+                        t=np.concatenate([leg.t for leg in legs]).astype(np.float32),
+                        q=np.concatenate([leg.q for leg in legs]).astype(np.float32),
+                        meta=np.frombuffer(json.dumps(meta, separators=(",", ":")).encode(), dtype=np.uint8))
+    return {"path": str(path), "bytes": path.stat().st_size, "legs": len(legs), "dropped": len(dropped)}
+
+
+def read_leg_file(path: Path = LEG_FILE) -> tuple[list[RealLeg], list[dict[str, Any]], int]:
+    """(legs, dropped, the dataset's leg total) from the leg file; time and joints come back as float64."""
+    with np.load(path) as data:
+        counts, t, q = data["counts"], data["t"].astype(np.float64), data["q"].astype(np.float64)
+        meta = json.loads(data["meta"].tobytes().decode())
+    edges = np.concatenate([[0], np.cumsum(counts)])
+    legs = [RealLeg(m["run"], m["move_key"], m["name"], m["kind"], t[a:b], q[a:b], m["real"])
+            for m, a, b in zip(meta["legs"], edges[:-1], edges[1:], strict=True)]
+    return legs, meta["dropped"], int(meta["dataset_total"])
 
 
 # ── the trajectory at a fraction of the flown speed ───────────────────────────────────────────────────────
@@ -441,9 +476,9 @@ def middle_legs(legs: Sequence[RealLeg]) -> list[RealLeg]:
 _WORKER_LEGS: dict[str, RealLeg] = {}
 
 
-def _worker_init() -> None:
+def _worker_init(leg_file: str | None = None) -> None:
     global _WORKER_LEGS
-    legs, _ = load_real_legs()
+    legs, _, _ = read_leg_file(Path(leg_file) if leg_file else LEG_FILE)
     _WORKER_LEGS = {leg.leg_id: leg for leg in legs}
 
 
@@ -455,7 +490,8 @@ def _task(task: tuple[str, float]) -> list[dict[str, Any]]:
         return [{"leg": leg_id, "fraction": fraction, "error": f"{type(error).__name__}: {error}"}]
 
 
-def run_study(tasks: Sequence[tuple[str, float]], stream: Path, *, workers: int = 1) -> None:
+def run_study(tasks: Sequence[tuple[str, float]], stream: Path, *, workers: int = 1,
+              leg_file: Path = LEG_FILE) -> None:
     """Run (leg_id, fraction) groups, appending each group's rows to `stream` (JSONL) as it finishes; groups already
     in `stream` are skipped (resumable)."""
     done = set()
@@ -468,13 +504,14 @@ def run_study(tasks: Sequence[tuple[str, float]], stream: Path, *, workers: int 
     started = time.time()
     with stream.open("a") as out:
         if workers <= 1:
-            _worker_init()
+            _worker_init(str(leg_file))
             results: Iterable[list[dict[str, Any]]] = map(_task, todo)
             pool = None
         else:
             import multiprocessing
 
-            pool = multiprocessing.get_context("spawn").Pool(workers, initializer=_worker_init, maxtasksperchild=50)
+            pool = multiprocessing.get_context("spawn").Pool(workers, initializer=_worker_init, initargs=(str(leg_file),),
+                                                                 maxtasksperchild=50)
             results = pool.imap_unordered(_task, todo)
         try:
             for count, rows in enumerate(results, 1):
@@ -627,12 +664,11 @@ def definition() -> dict[str, Any]:
 
 
 def build_ledger(stream: Path, *, run_id: str, wall_s: float | None, dropped: Sequence[Mapping[str, Any]],
-                 legs: Sequence[RealLeg], extra: Mapping[str, Any] | None = None) -> dict[str, Any]:
+                 legs: Sequence[RealLeg], total: int, extra: Mapping[str, Any] | None = None) -> dict[str, Any]:
     rows = [json.loads(line) for line in stream.read_text().splitlines()]
     order = {(leg.leg_id): i for i, leg in enumerate(legs)}
     rows.sort(key=lambda r: (order.get(r["leg"], 10**6), float(r["fraction"]), RUNS.index(r["controller"])
                              if r.get("controller") in RUNS else 9))
-    total = len(dataset_legs())
     return _clean({
         "schema": SCHEMA,
         "generated": {"run_id": run_id, "wall_s": wall_s, "episodes": sum(1 for r in rows if "error" not in r),

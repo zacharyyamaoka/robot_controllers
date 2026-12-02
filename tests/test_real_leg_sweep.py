@@ -107,12 +107,25 @@ def test_no_column_input_commands_exactly_what_the_plain_leg_does():
     assert sweep.command_mismatch_ticks(banded_log, jtc_log) > 0
 
 
-@pytest.mark.skipif(not (sweep.DATASET / "part1_real_legs.json").exists(), reason="the three-gates dataset is absent")
-def test_every_real_leg_loads_and_its_peak_speed_matches_the_dataset():
-    legs, dropped = sweep.load_real_legs()
-    assert len(legs) + len(dropped) == 129
+def test_the_leg_file_holds_all_129_legs_and_their_flown_peak_speeds():
+    legs, dropped, total = sweep.read_leg_file()
+    assert total == 129 and len(legs) + len(dropped) == 129
+    assert sweep.LEG_FILE.stat().st_size < 2_000_000
+    assert {leg.kind for leg in legs} <= set(sweep.GROUPS)
     for leg in legs:
+        assert leg.q.shape == (len(leg.t), 6) and leg.t[0] == 0.0 and np.all(np.diff(leg.t) > 0)
         mine = sweep.peak_pct_rated(leg, 1.0)
-        for joint, theirs in leg.real["peak_pct_rated"].items():
-            if theirs is not None and joint in ("j2", "c1"):  # the five-bar's own ticks: the same samples
-                assert mine[joint] == pytest.approx(theirs, rel=1e-6, abs=1e-9), (leg.leg_id, joint)
+        for joint in ("j2", "c1"):  # the five-bar's own ticks: the dataset's samples, here in float32
+            theirs = leg.real["peak_pct_rated"][joint]
+            assert mine[joint] == pytest.approx(theirs, rel=2e-3, abs=2e-3), (leg.leg_id, joint)
+
+
+@pytest.mark.skipif(not (sweep.DATASET / "part1_real_legs.json").exists(), reason="the three-gates dataset is absent")
+def test_the_leg_file_is_the_run_folders_command_in_float32():
+    legs, dropped = sweep.load_real_legs()
+    stored, stored_dropped, _ = sweep.read_leg_file()
+    assert [leg.leg_id for leg in legs] == [leg.leg_id for leg in stored] and dropped == stored_dropped
+    for fresh, kept in zip(legs, stored, strict=True):
+        np.testing.assert_allclose(kept.t, fresh.t, atol=1e-6)
+        np.testing.assert_allclose(kept.q, fresh.q, atol=5e-7)
+        assert kept.kind == fresh.kind and kept.real == fresh.real
