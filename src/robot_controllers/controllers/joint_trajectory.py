@@ -47,6 +47,7 @@ from robot_controllers.controllers._switching import (
     Fade,
     acceleration_commanded_at,
     commanded_at,
+    fade_from,
     overshoot_s,
     sample_held,
     start_mismatch,
@@ -566,8 +567,7 @@ class JointTrajectoryController(_TrajectoryStreamer):
         as `replace_input` starts it."""
         if self.config.blend_s <= 0.0 or self._hold is not None:
             return None
-        under = None if self._fade is None else self._fade.still_running_at(switch_s)
-        return Fade(self._sampler, under, switch_s, self.config.blend_s)
+        return fade_from(self._sampler, self._fade, switch_s, self.config.blend_s)
 
     def _report_end(self) -> None:
         """This tick the active trajectory went done or aborted: say so, once."""

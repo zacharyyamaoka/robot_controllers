@@ -1,7 +1,7 @@
 """`JointTrajectoryController.submit` (CONTRACT amendment 8): what the builder decided beyond the acceptance ruler
-(tests/test_acceptance_submit_*.py, which this file never edits): blends that overlap, the prediction during a
-blend, `done` and the path guard during a blend, what an abort or a `replace_input` does to the pending slot, and
-the helpers both JTCs share.
+(tests/test_acceptance_submit_*.py, which this file never edits): blends that overlap and what happens past
+`MAX_FADES` of them, the prediction during a blend, `done` and the path guard during a blend, what an abort
+or a `replace_input` does to the pending slot, and the helpers both JTCs share.
 """
 
 from __future__ import annotations
@@ -15,7 +15,15 @@ from robot_msgs.trajectory import JointTrajectory
 from test_acceptance_submit_common import JOINTS, cruise, jtc, kinds, measured, oracle, run, tick, trajectory_from
 
 from robot_controllers.controllers._sampling import TrajectorySampler
-from robot_controllers.controllers._switching import Fade, commanded_at, overshoot_s, smoothstep, start_mismatch
+from robot_controllers.controllers._switching import (
+    MAX_FADES,
+    Fade,
+    commanded_at,
+    fade_from,
+    overshoot_s,
+    smoothstep,
+    start_mismatch,
+)
 from robot_controllers.controllers.joint_trajectory import (
     EVENT_BACKLOG,
     JointTrajectoryConfig,
@@ -125,6 +133,125 @@ def test_blended_steps_stay_small_through_overlapping_switches():
         previous = position
     # The fades themselves move at up to |q_new - q_old| x max(dw/dtau) = 1.3 rad x 1.875 / 0.2 s.
     assert largest <= (0.5 + 1.3 * 1.875 / BLEND_S) * 0.01
+
+
+# --- more overlapping fades than MAX_FADES (round 2) --------------------------------------------------
+
+
+def fades_in_a_row(count: int = MAX_FADES, gap_s: float = 0.01) -> tuple[TrajectorySampler, Fade]:
+    """`count` blended switches `gap_s` apart between far-apart curved trajectories, each with its own
+    feed-forward: the last one switched to and the fade it came in through, every fade still running."""
+
+    def far_apart(index: int) -> TrajectorySampler:
+        motion = curved(start=0.5 * index * (-1) ** index)
+        return TrajectorySampler(
+            JointTrajectory(
+                t=motion.t,
+                joint_names=JOINTS,
+                positions=motion.positions,
+                velocities=motion.velocities,
+                effort=(index + 1.0) * np.ones_like(motion.positions),
+            )
+        )
+
+    sampler, fade = far_apart(0), None
+    for index in range(count):
+        fade = fade_from(sampler, fade, gap_s, BLEND_S)
+        sampler = far_apart(index + 1)
+    return sampler, fade
+
+
+def test_up_to_max_fades_overlapping_fades_are_kept_whole():
+    sampler, fade = fades_in_a_row()
+    assert fade.depth == MAX_FADES
+    link = fade
+    while link is not None:
+        assert link.shift is None
+        link = link.under
+    assert fade_from(sampler, None, 0.01, BLEND_S).depth == 1
+
+
+def test_a_switch_past_the_cap_lets_go_of_a_trajectory_that_had_hardly_come_in():
+    """The fifth switch 0.01 s after the fourth: the fourth trajectory (weight w(0.05) ~ 1e-3) is dropped,
+    what it was fading from runs on with the fades under it, and the command does not step."""
+    sampler, fade = fades_in_a_row()
+    command = commanded_at(sampler, fade, 0.01)
+    folded = fade_from(sampler, fade, 0.01, BLEND_S)
+    assert folded.depth == MAX_FADES
+    assert folded.sampler is fade.sampler and folded.under is fade.under
+    np.testing.assert_allclose(folded.old(0.0)[0], command[0], rtol=0, atol=1e-15)
+    np.testing.assert_allclose(folded.old(0.0)[2], command[2], rtol=0, atol=1e-15)
+    # The shift is the part of the gap the dropped trajectory had closed, and it stays that while the old side
+    # runs on underneath.
+    weight = smoothstep(0.01 / BLEND_S)[0]
+    assert weight < 2e-3
+    gap = sampler.sample(0.01)[0] - fade.old(0.01)[0]
+    np.testing.assert_allclose(folded.shift[0], weight * gap, rtol=0, atol=1e-15)
+    running_on = commanded_at(fade.sampler, fade.under, fade.switch_s + 0.01 + 0.05)
+    np.testing.assert_allclose(folded.old(0.05)[0], running_on[0] + folded.shift[0], rtol=0, atol=1e-15)
+    np.testing.assert_array_equal(folded.old(0.05)[1], running_on[1])  # a constant shift adds no velocity
+
+
+def test_a_switch_past_the_cap_keeps_a_trajectory_that_had_mostly_come_in():
+    """The fifth switch 0.15 s after the fourth (weight w(0.75) ~ 0.9, the three fades under it still
+    running): that trajectory is kept alone, shifted by what was left of the gap, and the command does not
+    step."""
+    sampler, fade = fades_in_a_row()
+    assert fade.still_running_at(0.15).depth == MAX_FADES
+    command = commanded_at(sampler, fade, 0.15)
+    folded = fade_from(sampler, fade, 0.15, BLEND_S)
+    assert folded.depth == 1 and folded.sampler is sampler and folded.switch_s == 0.15
+    np.testing.assert_allclose(folded.old(0.0)[0], command[0], rtol=0, atol=1e-15)
+    np.testing.assert_allclose(folded.old(0.0)[2], command[2], rtol=0, atol=1e-15)
+    weight = smoothstep(0.15 / BLEND_S)[0]
+    assert weight > 0.85
+    gap = fade.old(0.15)[0] - sampler.sample(0.15)[0]
+    np.testing.assert_allclose(folded.shift[0], (1.0 - weight) * gap, rtol=0, atol=1e-15)
+
+
+def test_under_submits_that_never_pause_the_command_still_moves_on_to_newer_trajectories():
+    """A submit every tick with a blend 200 ticks long, each trajectory resting 1 mrad above the last: the
+    level commanded is never more than 1.5 blend_s old (keeping the oldest fades and freezing them would leave
+    it at the first level for as long as submits keep coming), no more than MAX_FADES fades ever run, and
+    blend_s after the last submit the command is exactly the last trajectory."""
+    blend_s, rise = 2.0, 0.1  # s; rad of level per second of submits
+    controller = jtc(cruise(speed=0.0, duration_s=30.0), blend_s=blend_s)
+    tick(controller)
+    level = 0.0
+    for index in range(1, 801):
+        level = rise * index * 0.01
+        assert controller.submit(cruise(speed=0.0, start=level, duration_s=30.0)).accepted
+        position = tick(controller).position
+        assert controller._fade.depth <= MAX_FADES
+        if index * 0.01 > 2 * blend_s:
+            assert index * 0.01 - position[0] / rise <= 1.5 * blend_s
+    np.testing.assert_allclose(run(controller, 201)[-1].position, [level, 0.2], rtol=0, atol=1e-12)
+
+
+def test_the_prediction_of_a_switch_past_the_cap_is_what_is_then_commanded():
+    """J4 when the pending switch will let a fade go: predicted_state mixes the same folded fade the switch
+    then runs, and its acceleration is the slope of that velocity."""
+    controller = jtc(curved(), blend_s=BLEND_S)
+    run(controller, 10)
+    for index in range(MAX_FADES):  # blended switches on ticks in a row; the last one's clock reads 0
+        assert controller.submit(curved(start=0.3 * (index + 1))).accepted
+        tick(controller)
+    assert controller._fade.depth == MAX_FADES
+    assert controller.submit(cruise(speed=-0.3, start=0.9, elbow=-0.2), at_s=0.02, name="fifth").accepted
+    ahead = controller.predicted_state(0.02 + 0.07)
+    step = 1e-5
+    for tau in (0.02, 0.1, 0.16):
+        _, before, _ = controller.predicted_state(0.02 + tau - step)
+        _, after, _ = controller.predicted_state(0.02 + tau + step)
+        np.testing.assert_allclose(
+            controller.predicted_state(0.02 + tau).acceleration, (after - before) / (2 * step), atol=1e-4
+        )
+    run(controller, 9)  # clock 0.01, 0.02 (the switch: 0 on the new axis), then 0.01 .. 0.07
+    command = tick(controller, 0.0)
+    assert controller.active_name == "fifth" and controller.clock_s == pytest.approx(0.07, abs=1e-9)
+    assert controller._fade.depth == MAX_FADES and controller._fade.shift is not None
+    np.testing.assert_allclose(ahead.position, command.position, atol=1e-9)
+    np.testing.assert_allclose(ahead.velocity, command.velocity, atol=1e-9)
 
 
 def test_the_prediction_during_a_fade_is_what_is_then_commanded():

@@ -13,7 +13,7 @@ Every `time` here is on the trajectory's own `t` axis, as `TrajectorySampler.sam
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 import numpy as np
@@ -125,6 +125,11 @@ def smoothstep(s: float) -> tuple[float, float, float]:
     return weight, slope, curvature
 
 
+MAX_FADES = 4
+"""The most cross-fades that run at once, however often a blended switch comes (see `fade_from`). Up to this
+many overlapping fades are mixed exactly."""
+
+
 @dataclass(frozen=True, slots=True)
 class Fade:
     """A blended switch still in progress: what was commanded before it, cross-faded out over `duration_s`.
@@ -139,6 +144,15 @@ class Fade:
     under: Fade | None
     switch_s: float
     duration_s: float
+    shift: tuple[np.ndarray, np.ndarray] | None = None
+    """A constant (position, effort) added to the old side, set by `fade_from` when it lets a fade go."""
+
+    def old(self, tau: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """The old side `tau` s after the switch: what was being commanded, running on."""
+        position, velocity, effort = commanded_at(self.sampler, self.under, self.switch_s + tau)
+        if self.shift is not None:
+            position, effort = position + self.shift[0], effort + self.shift[1]
+        return position, velocity, effort
 
     def mix(
         self, tau: float, position: np.ndarray, velocity: np.ndarray, effort: np.ndarray
@@ -151,7 +165,7 @@ class Fade:
         WHY the last term: the velocity command is the time derivative of the position command, so the
         board's damping does not fight the fade. Effort (the feed-forward) is faded as the position is.
         """
-        old_position, old_velocity, old_effort = commanded_at(self.sampler, self.under, self.switch_s + tau)
+        old_position, old_velocity, old_effort = self.old(tau)
         weight, slope, _ = smoothstep(tau / self.duration_s)
         keep = 1.0 - weight
         return (
@@ -168,7 +182,50 @@ class Fade:
         if time >= self.duration_s:
             return None
         under = None if self.under is None else self.under.still_running_at(self.switch_s + time)
-        return self if under is self.under else Fade(self.sampler, under, self.switch_s, self.duration_s)
+        return self if under is self.under else replace(self, under=under)
+
+    @property
+    def depth(self) -> int:
+        """How many cross-fades are running here: this one and every one under it."""
+        count, fade = 1, self.under
+        while fade is not None:
+            count, fade = count + 1, fade.under
+        return count
+
+
+def fade_from(sampler: TrajectorySampler, fade: Fade | None, switch_s: float, duration_s: float) -> Fade:
+    """The cross-fade a blended switch begins: what was being commanded (`sampler`, itself switched to through
+    `fade`) from `switch_s` on its clock on, to be faded out over `duration_s`.
+
+    At most `MAX_FADES` run at once. WHY a cap (CONTRACT amendment 8, round 2; Zach, 2026-12-02: "JTC just
+    blends between Trajectories", however often the layer above sends one): every running fade is sampled on
+    every tick, so a tree that submits again each tick with a long blend (ARCHITECTURE D11's keep-fresh loop)
+    made a tick cost one more trajectory sample per submit, and overflowed the stack near 500 of them.
+
+    When `MAX_FADES` are still running, the fade this switch interrupts (the one bringing `sampler` in) is
+    let go instead of kept under the new one. Of its two sides the one carrying less of the command goes:
+    `sampler` while its weight is under a half (it had hardly come in; what it was fading from runs on, the
+    fades under it too), else everything under it. The side kept is shifted by a constant, the gap between it
+    and the command at `switch_s`, so the position and effort never step; the gap fades out with that side.
+    The commanded velocity does step, by the weight let go (at most a half) times the two sides' velocity
+    difference plus that fade's own term; for a submit every tick the weight is w(dt / blend_s).
+
+    WHY the interrupted fade and not the oldest: while submits keep coming the newest trajectory has had no
+    time to gain weight, so letting it go changes nothing, and the older fades run to their ends and make
+    room for the next ones (the command stays about one blend behind). Freezing the oldest instead would
+    hold the arm on the first trajectory for as long as submits keep coming.
+    """
+    running = None if fade is None else fade.still_running_at(switch_s)
+    if running is None or running.depth < MAX_FADES:
+        return Fade(sampler, running, switch_s, duration_s)
+    weight, _, _ = smoothstep(switch_s / running.duration_s)  # how far `sampler` had come in
+    if weight < 0.5:
+        kept = Fade(running.sampler, running.under, running.switch_s + switch_s, duration_s)
+    else:
+        kept = Fade(sampler, None, switch_s, duration_s)
+    position, _, effort = commanded_at(sampler, running, switch_s)
+    kept_position, _, kept_effort = kept.old(0.0)
+    return replace(kept, shift=(position - kept_position, effort - kept_effort))
 
 
 def commanded_at(
@@ -191,9 +248,8 @@ def acceleration_commanded_at(sampler: TrajectorySampler, fade: Fade | None, tim
     if fade is None or time >= fade.duration_s:
         return acceleration
     position, velocity, _ = sample_held(sampler, time)
-    old_time = fade.switch_s + time
-    old_position, old_velocity, _ = commanded_at(fade.sampler, fade.under, old_time)
-    old_acceleration = acceleration_commanded_at(fade.sampler, fade.under, old_time)
+    old_position, old_velocity, _ = fade.old(time)
+    old_acceleration = acceleration_commanded_at(fade.sampler, fade.under, fade.switch_s + time)
     weight, slope, curvature = smoothstep(time / fade.duration_s)
     return (
         (1.0 - weight) * old_acceleration
