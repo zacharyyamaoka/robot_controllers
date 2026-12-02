@@ -32,4 +32,16 @@ Config switches, all off by default: `continuity_tol_rad` / `continuity_tol_rad_
 controller will be commanding at `at_s`), `start_tolerance_rad` (refuse a start that is off the measured state) and
 `blend_s` (cross-fade into the new trajectory). Details: `docs/CONTRACT.md`, amendment 8.
 
+Is the C++ controller the Python one, to the last bit? Wrap either in the call log: a proxy that writes one line per call
+made from outside (inputs and answer, every float as `float.hex()`, the readable state after it), so the same Python
+writes both logs. Two runs are the same when their logs are byte-identical apart from `#` comment lines; the first
+difference says whether the controller answered differently or the inputs already differed.
+
+```python
+from robot_controllers.controllers.call_log import logged
+
+with logged(controller, "python.log") as jtc: run(jtc)               # use the proxy wherever the controller was used
+# python -m robot_controllers.controllers.call_log compare python.log cpp.log     exit 0 = same, 1 = different
+```
+
 See `docs/CONTRACT.md` for the build contract and `results/` for the latest ladder results.
