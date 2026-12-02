@@ -537,13 +537,21 @@ def main() -> None:
     def speed_text(value):
         return "no listed speed" if value is None else f"{value:g} mm/s"
 
-    def g1_caveat(controller: str) -> str:
+    def g1_words(controller: str) -> str:
+        """What the headline must say when a controller passes the headline's gates but not G1 (Codex audit,
+        2026-12-02: "passes every gate" was wrong for soft z): the poses failing at its headline speed, and overall."""
         g1 = summary["g1"].get(controller) or {}
-        if not g1 or g1["passed"] == g1["total"]:
+        if controller == "jtc_deployed" or not g1 or g1["passed"] == g1["total"]:
             return ""
-        return (f" Its catch: in free space it tracks up to {fmt(g1['worst_tool_p95_mm'], 2)} mm (p95) against the "
-                f"JTC's {fmt(summary['g1']['jtc_deployed']['worst_tool_p95_mm'], 2)} mm, failing G1 on "
-                f"{g1['total'] - g1['passed']} of {g1['total']} free rows (G1 is not part of the headline).")
+        speed = head[controller]["speed_mm_s"]
+        free = {(r["controller"], r["pose"]): r["metrics"]["tool_p95_mm"]
+                for r in rows if r["scene"] == "free" and r["speed_mm_s"] == speed}
+        poses = sorted(pose for (name, pose) in free if name == controller)
+        failing = sum(1 for pose in poses if free[(controller, pose)] > 1.10 * free[("jtc_deployed", pose)])
+        return (f", but fails the free-space tracking gate G1 at {failing} of {len(poses)} poses at that speed "
+                f"({g1['total'] - g1['passed']} of {g1['total']} free rows overall: up to "
+                f"{fmt(g1['worst_tool_p95_mm'], 2)} mm p95 against the JTC's "
+                f"{fmt(summary['g1']['jtc_deployed']['worst_tool_p95_mm'], 2)} mm)")
 
     def stop_words(entry: dict) -> str:
         limit = entry["limiting"]
@@ -556,11 +564,12 @@ def main() -> None:
         calm = ("No controller passes every gate on all three real poses even at 10 mm/s; the JTC as deployed is "
                 f"stopped by {stop_words(jtc)}. Simulation only, with the real watch and lift.")
     else:
-        calm = (f"Touch at up to {speed_text(head[best]['speed_mm_s'])} with {LABELS[best]} (<code>{best}</code>)"
+        calm = (f"In simulation, {LABELS[best]} (<code>{best}</code>) passes the reach and contact gates up to a "
+                f"{speed_text(head[best]['speed_mm_s'])} touch{g1_words(best)}."
                 + ("" if best == "jtc_deployed" else
-                   f"; the deployed JTC is safe to {speed_text(jtc['speed_mm_s'])}")
-                + f". Going faster is stopped by {stop_words(head[best])}."
-                + g1_caveat(best) + " Simulation only, with the real watch and lift.")
+                   f" The deployed JTC passes every gate to {speed_text(jtc['speed_mm_s'])}.")
+                + f" Going faster is stopped by {stop_words(head[best])}."
+                + " Simulation only, with the real watch and lift.")
     sections = [
         "<h1>Five-bar touch ladder, round 2</h1>"
         f'<p class="muted">robot_controllers amendment 9 §9.11 · ledger <code>results/touch/results.json</code> run '

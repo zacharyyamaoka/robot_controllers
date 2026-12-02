@@ -24,7 +24,7 @@ classifiers = [
 # WHY numpy + robot_msgs only: a controller is a functional core (Zach, 2026-11-11: "its a functional library so
 # the interfaces are defined by the robot_msgs types"). It must run in plain same-thread Python; the bench,
 # W&B logging and the site are extras so a deployment never pulls MuJoCo or wandb.
-dependencies = ["numpy>=1.26", "robot-msgs>=0.3.0"]
+dependencies = ["numpy>=1.26", "robot-msgs>=0.20.0"]
 
 [project.optional-dependencies]
 bench = ["mujoco==3.11.0"]
