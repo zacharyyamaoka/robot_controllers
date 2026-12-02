@@ -6,6 +6,7 @@
                               [--seeds 0] [--workers N]
     robot-controllers study [--arm planar_arm|ur5e ...] [--dimension rate|speed|... ...] [--workers N]
     robot-controllers touch [--workers 2] [--subset] [--out PATH] [--no-sidecar]
+    robot-controllers legsweep [--middle] [--workers 2] [--stream PATH] [--out PATH]
     robot-controllers calibrate [--arm planar_arm] [--target calibration] [--rate 100] [--method xcorr|sweep]
                                 [--bus-ms 2 8] [--jitter-ms 0] [--nominal-ms 5.5] [--tolerance-ms 2] [--json]
     robot-controllers grade [--arm A ...] [--config P4s ...] [--workers 2] [--fresh] [--no-wait] [--requests]
@@ -65,6 +66,18 @@ def main(argv: list[str] | None = None) -> int:
                        "reactions, every controller) and four sweep groups")
     touch.add_argument("--out", help="ledger path (default results/touch/results.json; --subset: results.subset.json)")
     touch.add_argument("--no-sidecar", action="store_true", help="do not write the trace sidecar")
+
+    legsweep = sub.add_parser(
+        "legsweep",
+        help="the real-leg speed sweep (docs/real_leg_sweep.md): the pick loop's real legs at 0.1-2x their flown "
+        "speed -> results/real_leg_sweep/results.json",
+    )
+    legsweep.add_argument("--middle", action="store_true", help="the middle rung: 5 legs x 0.1, 1, 2")
+    legsweep.add_argument("--workers", type=int, default=1, help="processes (at most 2)")
+    legsweep.add_argument("--stream", help="JSONL the rows stream to (resumable; default under the traces root)")
+    legsweep.add_argument("--out", help="ledger path (default results/real_leg_sweep/results.json; --middle: "
+                          "results.middle.json)")
+    legsweep.add_argument("--run-id", help="reuse a run id (resume its stream)")
 
     calibrate = sub.add_parser(
         "calibrate",
@@ -129,6 +142,8 @@ def main(argv: list[str] | None = None) -> int:
         return _calibrate(args)
     if args.command == "touch":
         return _touch(args)
+    if args.command == "legsweep":
+        return _legsweep(args)
     if args.command == "grade":
         return _grade(args)
     if args.command == "recommend":
@@ -186,6 +201,42 @@ def main(argv: list[str] | None = None) -> int:
         path = write_results(document)
         recommendation = document["summary"].get("recommendation") or {}
         print(f"{box.name}: wrote {path}; recommendation: {recommendation.get('controller')} - {recommendation.get('why')}")
+    return 0
+
+
+def _legsweep(args: argparse.Namespace) -> int:
+    """`robot-controllers legsweep`: replay the real legs at each speed fraction, stream rows, write the ledger."""
+    import json
+    import time
+    from pathlib import Path
+
+    from robot_controllers.bench import real_leg_sweep as study
+
+    if args.workers > 2:
+        print("legsweep: --workers is at most 2", file=sys.stderr)
+        return 2
+    run_id = args.run_id or time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    legs, dropped = study.load_real_legs()
+    chosen = study.middle_legs(legs) if args.middle else legs
+    fractions = study.MIDDLE_FRACTIONS if args.middle else study.FRACTIONS
+    tasks = [(leg.leg_id, f) for leg in chosen for f in fractions]
+    stream = Path(args.stream) if args.stream else study.TRACES_ROOT / run_id / (
+        "rows.middle.jsonl" if args.middle else "rows.jsonl")
+    print(f"legsweep {run_id}: {len(legs)} of {len(study.dataset_legs())} legs replay ({len(dropped)} dropped); "
+          f"{len(tasks)} groups -> {stream}", flush=True)
+    started = time.time()
+    study.run_study(tasks, stream, workers=args.workers)
+    wall = time.time() - started
+    root = Path(__file__).resolve().parents[3]
+    default = root / "results" / "real_leg_sweep" / ("results.middle.json" if args.middle else "results.json")
+    path = Path(args.out) if args.out else default
+    ledger = study.build_ledger(stream, run_id=run_id, wall_s=round(wall, 1), dropped=dropped, legs=legs,
+                                extra={"workers": args.workers, "middle": bool(args.middle), "stream": str(stream),
+                                       **study.provenance()})
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(ledger, separators=(",", ":")))
+    print(f"wrote {path} ({path.stat().st_size / 1e6:.2f} MB), {ledger['generated']['episodes']} episodes in "
+          f"{wall:.0f} s")
     return 0
 
 
