@@ -1094,3 +1094,47 @@ detail text), `cancel_pending`, `predicted_state` (the same `PredictedState`), `
    14.4 us), because building the `ServoCommand` (about 9 us, which the Python pays too) and the ctypes call dominate;
    a submit every tick with four fades costs about 32 us against 178 us, and `predicted_state` 3 us against 7 to 9 us.
    The whole speed shows when a C++ caller drives the header directly.
+
+## Amendment 10 (2026-12-02: the branching JTC in C++; additive)
+
+Zach, 2026-12-02: "With 1 click I want to be able to switch between running the code stack in cpp or python." The pick
+loop's controller, `BranchingJointTrajectoryController` (pick loop v1 contract C1), gets its C++ twin:
+`robot_controllers.controllers.branching_jtc_cpp.BranchingJointTrajectoryControllerCpp`, the same constructor and the
+whole public surface (`load`, `replace_input`, `splice`, `arm_branch`, `disarm`, `predicted_state`, `predicted_accel`,
+`tick(state, dt, signals)`, `drain_events`, `diagnostics`, `clock_s`, `active`, `status`, `message`, `time_s`,
+`active_input`, `trajectory`). It takes the Python module's own `Trigger` and `Branch` (callable guards included) and the
+robot_msgs `ConditionalJointTrajectory` / `TrajectoryBranch` messages, returns its `ControllerEvent`s and raises its
+`SpliceError`. Everything of amendments 2 and 9 holds.
+
+1. **The ruler.** `tests/test_cpp_parity_branching.py` (committed before the port, `33b1830`, read-only to it): 252
+   seeded scenarios in 15 families (triggers, branches by signals and by the measured state, nested branches, cascades
+   of switches in one late tick, splices accepted and refused, starts exactly on the continuity tolerance and one float
+   past it, the path-tolerance abort, 1 to 64 joints), plus the surface. After every call the two transcript lines are
+   equal with every float written by `float.hex()`, the guards each call ran (which, in what order, with what state and
+   signals) included. All pass, also with `PARITY_PROOF_DIR` set.
+2. **What lives where.** The C++ law (`cpp/include/robot_controllers/branching_joint_trajectory_controller.hpp`, on the
+   JTC's `sampling.hpp` and `switching.hpp`) owns every piece of tick-path state and makes every decision a tick makes:
+   the clock and controller time, the active segment and its pending triggers and branches, the pending splice with the
+   names it replaced, the hold and the events. The adapter owns words and Python objects. A plan reaches the law as
+   data through staging calls (each trajectory by tag, each name, trigger and branch as an integer reference, each
+   joint-name tuple as an interned id), and the law checks it (the continuity checks, in the Python's order) and adopts
+   it on `load`, `splice` or `arm_branch`. A guard stays a Python callable: the law asks it through a callback with the
+   branch's reference and the adapter calls it with the tick's own state and signals, so the order and number of guard
+   calls are the Python law's. The adapter runs only the stateless checks with the Python helpers themselves
+   (`_unpack`, `TrajectorySampler`, `per_joint`, `check_dt`, `JointSelector`) and hands their failures to the law, which
+   says when in its order of checks each is raised.
+3. **No allocation, lock or I/O in a C++ tick.** Plans are allocated when staged and freed (unreachable ones) on the next
+   `load`, `splice` or `arm_branch`; the pending-branch lists are reserved for the largest list a tick can switch to;
+   events go to a ring of 8192 and their name lists to a ring of 65536 entries. The Python law's event list is
+   unbounded, so the adapter moves events out whenever the law reports the rings half full; only a single tick that
+   fires more than 4096 events would lose the oldest.
+4. **Its own library.** `cpp/branching_jtc_capi.cpp` builds `librobot_controllers_bjtc-<hash>.so` (on first use, into the
+   same cache; `$ROBOT_CONTROLLERS_BJTC_LIB` overrides), so the JTC's C ABI is untouched. `rc_bjtc_abi_version()` is 1.
+5. **Speed** (this machine, six joints, one run): the law is about 0.6 us a tick (clock reads included) against about
+   9 us of Python law; through the adapter a tick costs about 15 to 18 us against 18 to 56 us, because the
+   `ServoCommand` both build costs about 12 us. `predicted_state` takes about 10 us against 12 to 22 us, a splice about
+   17 to 22 us against 26 to 36 us. As with the JTC, the whole speed shows when a C++ caller drives the header.
+6. **What the ruler cannot tell apart** (a mutation check left these alive, each equivalent on every reachable state the
+   scenarios build): the non-inclusive crossing test after a tick, `processed_to` after a decision, and sampling a
+   candidate's start held or not (they differ only for a one-sample splice or branch, which no scenario reaches past
+   its joint-name check). The C++ follows the Python there line by line.
