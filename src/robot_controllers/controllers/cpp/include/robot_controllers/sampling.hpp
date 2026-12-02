@@ -8,17 +8,19 @@
 // back bit-exact; a fused multiply-add would round differently and break parity with the reference law.
 //
 // What the Python law does beside its numbers (`PythonEffects`, below): where it would raise (an index out of
-// range, a float division by zero or a float power that overflows) and which numpy operations would warn
-// (overflow, invalid value, divide by zero). The C++ law computes on and records them; the Python adapters
-// raise and warn from the record, so the twin raises and warns exactly where the reference does. A C++ caller
-// that does not care (the bam_ws moteus node) never reads it.
+// range, a float division by zero or a float power that overflows), and every numpy operation that raises a
+// floating-point flag, handed as it happens to the adapters' sink (`numpy_sink`), which warns or raises as numpy
+// would; a raise there stops the law at that operation, as it stops the Python law (CONTRACT amendment 12). A C++
+// caller that does not care (the bam_ws moteus node) installs no sink and pays a few comparisons per operation.
 #pragma once
 
 #include <algorithm>
 #include <array>
+#include <cfenv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 
 namespace robot_controllers {
@@ -39,6 +41,7 @@ enum class Fault : int {
   kIndex = 1,         // bisect_right(times, nan) runs off the end: IndexError('list index out of range')
   kZeroDivision = 2,  // `curvature / duration**2` with the square underflowed to 0: ZeroDivisionError
   kOverflow = 3,      // `duration**2` past the largest double: OverflowError (the float power)
+  kNumpy = 4,         // a numpy operation the caller's numpy error state made raise (the sink said so)
 };
 
 // The numpy ufunc an operation is (numpy names its warnings after it); a Python float op never warns.
@@ -56,14 +59,42 @@ enum NumpyOp : unsigned {
 // numpy's floating-point error kinds, in the order numpy reports them for one ufunc call.
 enum NumpyFlag : unsigned { kNpDivideByZero = 1, kNpOverflow = 2, kNpUnderflow = 4, kNpInvalid = 8 };
 
-// Per thread: the effects recorded since the C ABI call began (see EffectsCall in the shims).
+// The line of the Python law a numpy call is on: numpy warns from the law's own line, and Python's warning
+// filters ("default", "module", "once") count warnings per line, so the adapter warns from that line too.
+enum NumpySite : unsigned {
+  kSiteSamplePosition = 0,     // _sampling.py: position = keep * positions[lower] + weight * positions[upper]
+  kSiteSampleSlope = 1,        //   velocity = (positions[upper] - positions[lower]) / span
+  kSiteSampleVelocity = 2,     //   velocity = keep * velocities[lower] + weight * velocities[upper]
+  kSiteSampleEffort = 3,       //   keep * effort[lower] + weight * effort[upper]
+  kSiteAccelWeight = 4,        // _switching.py acceleration_at: weight = (time - times[lower]) / (...)
+  kSiteAccelBlend = 5,         //   (1.0 - weight) * accelerations[lower] + weight * accelerations[lower + 1]
+  kSiteAccelSpan = 6,          //   span = times[lower + 1] - times[lower]
+  kSiteAccelSlope = 7,         //   (velocities[lower + 1] - velocities[lower]) / span
+  kSiteFadeShift = 8,          // Fade.old: position + self.shift[0], effort + self.shift[1]
+  kSiteMixPosition = 9,        // Fade.mix: keep * old_position + weight * position
+  kSiteMixVelocity = 10,       //   keep * old_velocity + weight * velocity + (slope / d) * (position - old)
+  kSiteMixEffort = 11,         //   keep * old_effort + weight * effort
+  kSiteStartMismatch = 12,     // start_mismatch: error = np.abs(start - expected)
+  kSiteFadeFromShift = 13,     // fade_from: shift=(position - kept_position, effort - kept_effort)
+  kSiteFadeAccelKept = 14,     // acceleration_commanded_at: (1.0 - weight) * old_acceleration (and the adds)
+  kSiteFadeAccelWeighted = 15, //   + weight * acceleration
+  kSiteFadeAccelRate = 16,     //   + 2.0 * (slope / d) * (velocity - old_velocity)
+  kSiteFadeAccelBend = 17,     //   + (curvature / d**2) * (position - old_position)
+  kSitePathGuard = 18,         // joint_trajectory.py _command_at: error = np.abs(position - measured)
+};
+
+// What numpy does with a ufunc call that raised floating-point flags is the caller's (numpy.errstate, the
+// warning filters): the Python adapters install a sink that does exactly that, as the call happens, and
+// answers nonzero when it raised. The law then stops where the Python law stops: a raise inside a numpy call
+// is a fault like any other. Per library (the adapters set it once); called only inside an EffectsCall.
+using NumpySink = int (*)(unsigned site, unsigned op, unsigned flags);
+inline NumpySink numpy_sink = nullptr;
+
+// Per thread: where the Python law would have raised in the call in progress.
 struct PythonEffects {
-  static constexpr int kCapacity = 512;
   int fault = 0;           // Fault
-  int fault_at = 0;        // how many entries were recorded when it faulted (Python warned those, then raised)
   double fault_value = 0;  // kIndex: the time; kZeroDivision / kOverflow: the fade's duration (s)
-  int count = 0;
-  unsigned short entries[kCapacity] = {};  // (NumpyOp << 8) | NumpyFlag bits, one per ufunc call that flagged
+  bool sink_on = false;    // an adapter's call (EffectsCall) is in progress: numpy calls go to numpy_sink
 };
 
 inline thread_local PythonEffects python_effects{};
@@ -73,49 +104,135 @@ inline void report_fault(Fault fault, double value) {
   if (effects.fault != 0) return;
   effects.fault = static_cast<int>(fault);
   effects.fault_value = value;
-  effects.fault_at = effects.count;
 }
 
-inline void report_numpy(unsigned op, unsigned flags) {
+// A numpy call that raised `flags`. WHY nothing after a fault: the Python law stopped at it, so the numpy calls
+// after it never happened.
+inline void report_numpy(unsigned site, unsigned op, unsigned flags) {
   if (flags == 0) return;
   PythonEffects& effects = python_effects;
-  if (effects.count < PythonEffects::kCapacity) {
-    effects.entries[effects.count++] = static_cast<unsigned short>((op << 8) | flags);
-  }
+  if (effects.fault != 0 || !effects.sink_on) return;
+  const NumpySink sink = numpy_sink;
+  if (sink != nullptr && sink(site, op, flags) != 0) report_fault(Fault::kNumpy, 0.0);
 }
 
-// The flags IEEE raises for r = a + b, a - b or a * b, as numpy reports them (underflow is not tracked: numpy
-// ignores it by default). An infinite result of finite operands overflowed; a NaN of non-NaN operands is invalid.
+// Every public call of a law begins here: where an earlier call (a prediction at NaN) would have raised is not
+// this call's. WHY: the fault is a thread_local; left set it would stop every later tick on the thread.
+inline void begin_law_call() {
+  python_effects.fault = 0;
+  python_effects.fault_value = 0.0;
+}
+
+// Around a callback into the caller (a guard, a trigger's payload): whatever the caller does in it (another
+// controller's calls, through the header) leaves this call's fault as it was.
+class EffectsShield {
+ public:
+  EffectsShield() : saved_(python_effects) {}
+  EffectsShield(const EffectsShield&) = delete;
+  EffectsShield& operator=(const EffectsShield&) = delete;
+  ~EffectsShield() { python_effects = saved_; }
+
+ private:
+  PythonEffects saved_;
+};
+
+namespace detail {
+
+inline bool is_signaling(double value) {
+  std::uint64_t bits = 0;
+  std::memcpy(&bits, &value, sizeof bits);
+  return (bits & 0x7ff0000000000000ULL) == 0x7ff0000000000000ULL && (bits & 0x000fffffffffffffULL) != 0 &&
+         (bits & 0x0008000000000000ULL) == 0;
+}
+
+inline unsigned nan_flags(double a, double b) {
+  // A NaN result: invalid when an operand is a signaling NaN (the FPU raises it for any), or when no operand
+  // was a NaN (inf - inf, 0 * inf, 0 / 0); a quiet NaN passing through raises nothing.
+  if (is_signaling(a) || is_signaling(b)) return kNpInvalid;
+  return (std::isnan(a) || std::isnan(b)) ? 0u : static_cast<unsigned>(kNpInvalid);
+}
+
+// The FPU's own flags for one operation (0 add, 1 subtract, 2 multiply, 3 divide), as numpy reads them. Only
+// for a tiny result, where underflow depends on whether it was exact: rare, so a slow path is fine.
+// WHY volatile: the operation must happen between clearing and reading the flags; the caller's flags are put
+// back.
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+inline unsigned hardware_flags(int operation, double a, double b) {
+  std::fexcept_t saved;
+  std::fegetexceptflag(&saved, FE_ALL_EXCEPT);
+  std::feclearexcept(FE_ALL_EXCEPT);
+  volatile double left = a;
+  volatile double right = b;
+  double result;
+  switch (operation) {
+    case 0: result = left + right; break;
+    case 1: result = left - right; break;
+    case 2: result = left * right; break;
+    default: result = left / right; break;
+  }
+  volatile double kept = result;
+  (void)kept;
+  const int raised = std::fetestexcept(FE_DIVBYZERO | FE_OVERFLOW | FE_UNDERFLOW | FE_INVALID);
+  std::fesetexceptflag(&saved, FE_ALL_EXCEPT);
+  unsigned flags = 0;
+  if (raised & FE_DIVBYZERO) flags |= kNpDivideByZero;
+  if (raised & FE_OVERFLOW) flags |= kNpOverflow;
+  if (raised & FE_UNDERFLOW) flags |= kNpUnderflow;
+  if (raised & FE_INVALID) flags |= kNpInvalid;
+  return flags;
+}
+
+}  // namespace detail
+
+// The flags IEEE raises for r = a + b or a - b, as numpy reports them. A finite sum never raised anything (a
+// tiny one is exact: no underflow); an infinite one of finite operands overflowed.
 inline unsigned np_flags(double a, double b, double r) {
   if (std::isfinite(r)) return 0;
-  if (std::isnan(r)) return (std::isnan(a) || std::isnan(b)) ? 0u : static_cast<unsigned>(kNpInvalid);
+  if (std::isnan(r)) return detail::nan_flags(a, b);
   return (std::isfinite(a) && std::isfinite(b)) ? static_cast<unsigned>(kNpOverflow) : 0u;
+}
+
+// ... for r = a * b: a product in the normal range raised nothing; a tiny one underflowed if it was inexact.
+inline unsigned np_mul_flags(double a, double b, double r) {
+  const double magnitude = std::fabs(r);
+  if (magnitude > std::numeric_limits<double>::min() && magnitude <= std::numeric_limits<double>::max()) return 0;
+  if (std::isnan(r)) return detail::nan_flags(a, b);
+  if (std::isinf(r)) return (std::isfinite(a) && std::isfinite(b)) ? static_cast<unsigned>(kNpOverflow) : 0u;
+  if (r == 0.0 && (a == 0.0 || b == 0.0)) return 0;  // a zero factor: exact
+  return detail::hardware_flags(2, a, b);
 }
 
 // ... and for r = a / b: x / 0 is a division by zero (0 / 0 and inf / inf are invalid, inf / 0 raises nothing).
 inline unsigned np_div_flags(double a, double b, double r) {
-  if (std::isfinite(r)) return 0;
-  if (std::isnan(r)) return (std::isnan(a) || std::isnan(b)) ? 0u : static_cast<unsigned>(kNpInvalid);
-  if (b == 0.0) return std::isfinite(a) ? static_cast<unsigned>(kNpDivideByZero) : 0u;
-  return (std::isfinite(a) && std::isfinite(b)) ? static_cast<unsigned>(kNpOverflow) : 0u;
+  const double magnitude = std::fabs(r);
+  if (magnitude > std::numeric_limits<double>::min() && magnitude <= std::numeric_limits<double>::max()) return 0;
+  if (std::isnan(r)) return detail::nan_flags(a, b);
+  if (std::isinf(r)) {
+    if (b == 0.0) return std::isfinite(a) ? static_cast<unsigned>(kNpDivideByZero) : 0u;
+    return (std::isfinite(a) && std::isfinite(b)) ? static_cast<unsigned>(kNpOverflow) : 0u;
+  }
+  if (r == 0.0 && (a == 0.0 || std::isinf(b))) return 0;  // exact
+  return detail::hardware_flags(3, a, b);
 }
 
 // out = keep * low + weight * high, as numpy evaluates it: two multiplies, then the add (three ufunc calls).
-inline void np_blend(std::size_t count, double keep, const double* low, double weight, const double* high,
-                     double* out) {
+inline void np_blend(unsigned site, std::size_t count, double keep, const double* low, double weight,
+                     const double* high, double* out) {
   unsigned first = 0, second = 0, sum = 0;
   for (std::size_t index = 0; index < count; ++index) {
     const double kept = keep * low[index];
     const double weighted = weight * high[index];
     const double total = kept + weighted;
-    first |= np_flags(keep, low[index], kept);
-    second |= np_flags(weight, high[index], weighted);
+    first |= np_mul_flags(keep, low[index], kept);
+    second |= np_mul_flags(weight, high[index], weighted);
     sum |= np_flags(kept, weighted, total);
     out[index] = total;
   }
-  report_numpy(kNpMultiply, first);
-  report_numpy(kNpMultiply, second);
-  report_numpy(kNpAdd, sum);
+  report_numpy(site, kNpMultiply, first);
+  report_numpy(site, kNpMultiply, second);
+  report_numpy(site, kNpAdd, sum);
 }
 
 // --- the trajectory -----------------------------------------------------------------------------------------------
@@ -183,7 +300,7 @@ struct Sampler {
     const double keep = 1.0 - weight;
     const double* positions_lower = view.positions + lower * joints;
     const double* positions_upper = view.positions + upper * joints;
-    np_blend(joints, keep, positions_lower, weight, positions_upper, position);
+    np_blend(kSiteSamplePosition, joints, keep, positions_lower, weight, positions_upper, position);
     if (view.velocities == nullptr) {
       // WHY the segment slope, not zero: a zero velocity target makes the board's damping brake the motion.
       unsigned difference_flags = 0, quotient_flags = 0;
@@ -194,15 +311,15 @@ struct Sampler {
         quotient_flags |= np_div_flags(difference, span, slope);
         velocity[joint] = slope;
       }
-      report_numpy(kNpSubtract, difference_flags);
-      report_numpy(kNpDivide, quotient_flags);
+      report_numpy(kSiteSampleSlope, kNpSubtract, difference_flags);
+      report_numpy(kSiteSampleSlope, kNpDivide, quotient_flags);
     } else {
-      np_blend(joints, keep, view.velocities + lower * joints, weight, view.velocities + upper * joints, velocity);
+      np_blend(kSiteSampleVelocity, joints, keep, view.velocities + lower * joints, weight, view.velocities + upper * joints, velocity);
     }
     if (view.effort == nullptr) {
       for (std::size_t joint = 0; joint < joints; ++joint) effort[joint] = 0.0;
     } else {
-      np_blend(joints, keep, view.effort + lower * joints, weight, view.effort + upper * joints, effort);
+      np_blend(kSiteSampleEffort, joints, keep, view.effort + lower * joints, weight, view.effort + upper * joints, effort);
     }
   }
 
@@ -258,58 +375,48 @@ class TrajectoryClock {
 // The measured period must be finite and not negative (NaN fails `>=`).
 inline bool valid_dt(double dt) { return dt >= 0.0 && dt != std::numeric_limits<double>::infinity(); }
 
-// What a C ABI call hands back of `python_effects`: the effects of this call alone (nested calls, e.g. a guard
-// that predicts on another controller mid-tick, report their own).
+// What a C ABI call hands back of `python_effects`: where the Python law raised in this call. WHY `count` and
+// `entries` stay (always 0 now; numpy calls go to the sink as they happen): the layout the adapters check.
 struct EffectsOut {
+  static constexpr int kCapacity = 512;
   int fault = 0;
   int fault_at = 0;
   double fault_value = 0.0;
   int count = 0;
   int pad = 0;
-  unsigned short entries[PythonEffects::kCapacity] = {};
+  unsigned short entries[kCapacity] = {};
 };
 
-// RAII for a C ABI entry point: the effects recorded inside it start empty, and the caller's (an outer call in
-// progress on this thread) are put back when it ends.
+// RAII for a C ABI entry point of the adapters: the call starts with no fault and with numpy calls going to
+// the sink, and the caller's (an outer call in progress on this thread, e.g. the tick whose guard called this)
+// is put back when it ends.
 class EffectsCall {
  public:
-  EffectsCall() {
+  EffectsCall() : saved_(python_effects) {
     PythonEffects& effects = python_effects;
-    base_ = effects.count;
-    fault_ = effects.fault;
-    fault_at_ = effects.fault_at;
-    fault_value_ = effects.fault_value;
     effects.fault = 0;
+    effects.fault_value = 0.0;
+    effects.sink_on = numpy_sink != nullptr;
   }
   EffectsCall(const EffectsCall&) = delete;
   EffectsCall& operator=(const EffectsCall&) = delete;
 
-  // True when this call recorded anything.
-  bool any() const { return python_effects.fault != 0 || python_effects.count > base_; }
+  // True when this call raised.
+  bool any() const { return python_effects.fault != 0; }
 
   void write(EffectsOut* out) const {
     if (out == nullptr) return;
     const PythonEffects& effects = python_effects;
     out->fault = effects.fault;
     out->fault_value = effects.fault_value;
-    out->fault_at = effects.fault != 0 ? effects.fault_at - base_ : 0;
-    out->count = effects.count - base_;
-    for (int index = 0; index < out->count; ++index) out->entries[index] = effects.entries[base_ + index];
+    out->fault_at = 0;
+    out->count = 0;
   }
 
-  ~EffectsCall() {
-    PythonEffects& effects = python_effects;
-    effects.count = base_;
-    effects.fault = fault_;
-    effects.fault_at = fault_at_;
-    effects.fault_value = fault_value_;
-  }
+  ~EffectsCall() { python_effects = saved_; }
 
  private:
-  int base_ = 0;
-  int fault_ = 0;
-  int fault_at_ = 0;
-  double fault_value_ = 0.0;
+  PythonEffects saved_;
 };
 
 }  // namespace robot_controllers

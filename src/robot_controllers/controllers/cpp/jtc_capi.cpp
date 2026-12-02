@@ -3,8 +3,10 @@
 // WHY a C ABI and ctypes: no new Python dependency (pybind11/nanobind would be one) and no build backend
 // change; the adapter compiles this one file on first use. Every array is caller-owned double[]; the
 // trajectory arrays must stay alive while loaded (the adapter keeps references).
+#include <cstring>
 #include <ctime>
 #include <new>
+#include <type_traits>
 
 #include "robot_controllers/joint_trajectory_controller.hpp"
 
@@ -15,6 +17,11 @@ struct Handle {
   long long law_cpu_ns = 0;  // thread CPU time of the last tick's law, measured here (an upper bound: it
                              // includes half of each clock_gettime call)
 };
+
+// WHY trivially copyable: a deep copy or an unpickle copies the law's state as bytes (rc_jtc_save / restore),
+// then points its samplers at the new process's arrays (rc_jtc_rebind).
+static_assert(std::is_trivially_copyable<robot_controllers::JointTrajectoryController>::value,
+              "the law's state is copied as bytes");
 
 long long thread_cpu_ns() {
   timespec now{};
@@ -32,8 +39,9 @@ int rc_jtc_abi_version(void) { return 1; }
 
 // 2 = contract v2 (CONTRACT amendment 9): the rc_jtc_*2 functions, submit and the rest below. A library
 // without this symbol is contract v1 only. 3 = the Python law's effects too (rc_jtc_tick4, rc_jtc_predict2,
-// rc_jtc_submit2; CONTRACT amendment 11).
-int rc_jtc_features(void) { return 3; }
+// rc_jtc_submit2; CONTRACT amendment 11). 4 = numpy's errors as they happen (rc_jtc_set_numpy_sink), written
+// attributes (rc_jtc_set_active_name, rc_jtc_set_status) and copies (rc_jtc_save / restore / rebind; amendment 12).
+int rc_jtc_features(void) { return 4; }
 
 int rc_jtc_max_joints(void) { return static_cast<int>(robot_controllers::JointTrajectoryController::kMaxJoints); }
 
@@ -281,6 +289,40 @@ int rc_jtc_submit2(void* handle, long long bad_ref, size_t samples, size_t joint
                                      start_tolerance_rad, measured_mode, measured, text_ref, detail_ref, out);
   call.write(effects);
   return accepted;
+}
+
+// --- amendment 12 (rc_jtc_features() >= 4) --------------------------------------------------------------------
+
+// The function numpy's floating-point errors go to inside the effects calls above, as they happen (see
+// robot_controllers::NumpySink): it warns, prints, calls or raises as numpy.errstate says, and answers nonzero
+// when it raised, so the law stops there. Once per process; null turns it off.
+void rc_jtc_set_numpy_sink(robot_controllers::NumpySink sink) { robot_controllers::numpy_sink = sink; }
+
+void rc_jtc_set_active_name(void* handle, long long name) {
+  static_cast<Handle*>(handle)->controller.set_active_name(name);
+}
+
+// 0 running, 1 done, 2 aborted, 3 anything else the caller wrote.
+void rc_jtc_set_status(void* handle, int status) {
+  static_cast<Handle*>(handle)->controller.set_status(static_cast<robot_controllers::Status>(status));
+}
+
+size_t rc_jtc_state_size(void) { return sizeof(robot_controllers::JointTrajectoryController); }
+
+// The law's whole state as bytes (rc_jtc_state_size of them): what a copy of this controller starts from.
+void rc_jtc_save(const void* handle, void* out) {
+  std::memcpy(out, &static_cast<const Handle*>(handle)->controller, sizeof(robot_controllers::JointTrajectoryController));
+}
+
+// Overwrite the law's state with bytes rc_jtc_save wrote (in a library of the same build); then rc_jtc_rebind
+// every trajectory it reads.
+void rc_jtc_restore(void* handle, const void* state) {
+  std::memcpy(&static_cast<Handle*>(handle)->controller, state, sizeof(robot_controllers::JointTrajectoryController));
+}
+
+void rc_jtc_rebind(void* handle, long long tag, const double* times, const double* positions, const double* velocities,
+                   const double* accelerations, const double* effort) {
+  static_cast<Handle*>(handle)->controller.rebind(tag, times, positions, velocities, accelerations, effort);
 }
 
 }  // extern "C"

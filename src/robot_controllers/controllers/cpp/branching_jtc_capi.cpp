@@ -4,6 +4,7 @@
 //
 // Every array is caller-owned double[]; the trajectory arrays must stay alive while the law refers to them (the
 // adapter keeps them by tag and asks rc_bjtc_live_tags which those are).
+#include <cstring>
 #include <ctime>
 #include <new>
 
@@ -291,5 +292,47 @@ long long rc_bjtc_raised_ref(const void* handle) { return law(handle).raised_ref
 
 // How many events wait and how many list entries they carry (the room rc_bjtc_drain needs).
 void rc_bjtc_backlog(const void* handle, size_t* events, size_t* entries) { law(handle).backlog(events, entries); }
+
+// --- amendment 12: numpy's errors as they happen, written attributes, copies ----------------------------------
+
+// What this library has beyond ABI 1: 2 = the calls below.
+int rc_bjtc_features(void) { return 2; }
+
+// See rc_jtc_set_numpy_sink: numpy's floating-point errors in the effects calls go to `sink` as they happen.
+void rc_bjtc_set_numpy_sink(robot_controllers::NumpySink sink) { robot_controllers::numpy_sink = sink; }
+
+// A continuity tolerance as the attribute holds it: quantity 0 position / 1 velocity, mode 0 off (None), 1 one
+// value (values[0]), 2 one per joint (`count` values).
+void rc_bjtc_set_tolerance(void* handle, int quantity, int mode, size_t count, const double* values) {
+  law(handle).set_tolerance(quantity, mode, count, values);
+}
+
+// time_s with a mark naming a value the caller wrote that is not a float (0: a float).
+void rc_bjtc_set_time2(void* handle, double time_s, int mark) { law(handle).set_time_s(time_s, mark); }
+int rc_bjtc_time_mark(const void* handle) { return law(handle).time_mark(); }
+
+// 0 running, 1 done, 2 aborted, 3 anything else the caller wrote.
+void rc_bjtc_set_status(void* handle, int status) {
+  law(handle).set_status(static_cast<robot_controllers::Status>(status));
+}
+
+long long rc_bjtc_starts(const void* handle) { return law(handle).starts(); }
+
+// The law's state as bytes: returns how many; writes them when `capacity` is enough.
+size_t rc_bjtc_save(const void* handle, unsigned char* out, size_t capacity) {
+  const std::vector<unsigned char> bytes = law(handle).save();
+  if (out != nullptr && capacity >= bytes.size()) std::memcpy(out, bytes.data(), bytes.size());
+  return bytes.size();
+}
+
+// Returns 0 when the state was replaced by `data` (then rc_bjtc_rebind every trajectory), else -1, unchanged.
+int rc_bjtc_restore(void* handle, const unsigned char* data, size_t size) {
+  return law(handle).restore(data, size) ? 0 : -1;
+}
+
+void rc_bjtc_rebind(void* handle, long long tag, const double* times, const double* positions,
+                    const double* velocities, const double* accelerations, const double* effort) {
+  law(handle).rebind(tag, times, positions, velocities, accelerations, effort);
+}
 
 }  // extern "C"

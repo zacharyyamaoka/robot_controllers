@@ -28,13 +28,16 @@
 
 namespace robot_controllers {
 
-enum class Status : int { kRunning = 0, kDone = 1, kAborted = 2 };
+// kOther: a status the caller wrote that is none of the three (the Python law's `status` is a plain attribute,
+// and its tick compares it with "running" and "aborted"): the law leaves it as it is until it goes done or aborted.
+enum class Status : int { kRunning = 0, kDone = 1, kAborted = 2, kOther = 3 };
 
 inline const char* status_name(Status status) {
   switch (status) {
     case Status::kRunning: return "running";
     case Status::kDone: return "done";
     case Status::kAborted: return "aborted";
+    case Status::kOther: return "other";
   }
   return "unknown";
 }
@@ -66,6 +69,7 @@ enum StateRead : int {
   kStateCheckOk = 1,      // the state names every joint (JointSelector.check)
   kStatePositionsOk = 2,  // ... and its positions are readable (JointSelector.positions)
   kStateReadable = 3,
+  kStateHoldRaises = 4,   // the measured position cannot make a hold (not one value per joint): an abort raises
 };
 
 // tick_checked's codes below zero (nothing after the point named was done).
@@ -74,6 +78,7 @@ enum TickError : int {
   kTickStateCheck = -3,     // the state could not be checked where the Python law checks it
   kTickStatePositions = -4, // its positions could not be read where the Python law reads them
   kTickFault = -5,          // the Python law raises here (python_effects says what)
+  kTickHoldRaises = -6,     // aborted (status and worst joint set), and the hold could not be built: raise
 };
 
 enum class EventKind : int { kActivated = 0, kReplaced = 1, kRefused = 2, kDone = 3, kAborted = 4 };
@@ -146,6 +151,7 @@ class JointTrajectoryController {
   // for the joint names (what a path-abort event names).
   LoadError load(const TrajectoryView& trajectory, const double* accelerations, long long tag,
                  const double* path_tolerance_rad, const double* max_effort_nm, long long names_ref) {
+    begin_law_call();
     const LoadError error = check(trajectory);
     if (error != LoadError::kNone) return error;
     joints_ = trajectory.joints;
@@ -188,6 +194,11 @@ class JointTrajectoryController {
   // How long a submitted trajectory is cross-faded in (s); 0 = switch exactly at its at_s.
   void set_blend_s(double blend_s) { blend_s_ = blend_s; }
 
+  // What the caller wrote into the Python law's plain attributes, which its law reads: the active trajectory's
+  // name (the done and aborted events carry it) and the status (a tick compares it, a timed submit refuses it).
+  void set_active_name(long long name) { active_name_ = name; }
+  void set_status(Status status) { status_ = status; }
+
   // One control tick. `measured_positions` (one per joint, the trajectory's order) is read only when a path
   // tolerance is set; it may be null otherwise. Returns false, changing nothing, on an invalid dt.
   bool tick(const double* measured_positions, double dt) {
@@ -197,6 +208,7 @@ class JointTrajectoryController {
   // tick() for a caller that reads the measured state in advance and may fail to (`state`: StateRead bits):
   // returns 0, or a TickError at the very point the Python law raises, with what came before it done.
   int tick_checked(const double* measured_positions, double dt, int state) {
+    begin_law_call();
     if (!valid_dt(dt) || !loaded_) return kTickBadDt;
     switched_ = false;
     double time = clock_.advance(dt);
@@ -213,6 +225,7 @@ class JointTrajectoryController {
   // Checks a submit and, when every check passes, makes it the pending trajectory (replacing the one
   // waiting). A refusal changes nothing but the event it adds. The order of the checks is the Python law's.
   bool submit(const SubmitRequest& request, SubmitResult* result) {
+    begin_law_call();
     *result = SubmitResult{};
     const double clock = clock_.time();
     result->clock_s = clock;
@@ -227,6 +240,7 @@ class JointTrajectoryController {
       const Sampler& candidate = *request.trajectory;
       JointVector position, velocity, effort;
       sample_held(candidate, 0.0, position.data(), velocity.data(), effort.data());  // what it commands at t = 0
+      if (python_effects.fault != 0) return fault(result);  // numpy raised sampling it: nothing changes
       if (request.has_at) {
         const double at_s = request.at_s;
         if (!(at_s >= clock) || at_s == std::numeric_limits<double>::infinity()) {
@@ -237,13 +251,11 @@ class JointTrajectoryController {
           JointVector expected_position, expected_velocity, expected_effort;
           commanded_at(active_, fade_, 0, at_s, expected_position.data(), expected_velocity.data(),
                        expected_effort.data());
-          if (python_effects.fault != 0) {  // the Python's commanded_at raised: nothing changes
-            result->reason = static_cast<int>(Refusal::kFault);
-            return false;
-          }
+          if (python_effects.fault != 0) return fault(result);  // the Python's commanded_at raised: nothing changes
           const StartMismatch mismatch =
               start_mismatch(joints_, position.data(), velocity.data(), expected_position.data(),
                              expected_velocity.data(), request.continuity_tol_rad, request.continuity_tol_rad_s);
+          if (python_effects.fault != 0) return fault(result);
           if (mismatch.found) {
             reason = mismatch.quantity == Quantity::kPosition ? Refusal::kDiscontinuousPosition
                                                               : Refusal::kDiscontinuousVelocity;
@@ -262,6 +274,7 @@ class JointTrajectoryController {
         } else {
           const StartMismatch mismatch = start_mismatch(joints_, position.data(), nullptr, request.measured,
                                                         nullptr, request.start_tolerance_rad, nullptr);
+          if (python_effects.fault != 0) return fault(result);
           if (mismatch.found) {
             reason = Refusal::kStartFarFromMeasured;
             fill(result, mismatch);
@@ -289,6 +302,7 @@ class JointTrajectoryController {
 
   // Drop the pending trajectory: true when there was one.
   bool cancel_pending() {
+    begin_law_call();
     const bool had = has_pending_;
     has_pending_ = false;
     return had;
@@ -297,6 +311,7 @@ class JointTrajectoryController {
   // What the controller will command at `at_s` on the active clock, as things stand (a query: changes
   // nothing): the pending trajectory from its switch time on, any blend mixed in, the hold after an abort.
   void predicted_state(double at_s, double* position, double* velocity, double* acceleration) const {
+    begin_law_call();
     if (has_pending_) {
       const double switch_s = pending_has_at_ ? pending_at_s_ : clock_.time();
       if (at_s >= switch_s) {
@@ -365,6 +380,23 @@ class JointTrajectoryController {
     return count;
   }
 
+  // After the state was copied from another controller (a deep copy or an unpickle, through the C ABI): point
+  // every sampler of trajectory `tag` at that trajectory's arrays in this process.
+  void rebind(long long tag, const double* times, const double* positions, const double* velocities,
+              const double* accelerations, const double* effort) {
+    auto point = [&](Sampler& sampler) {
+      if (sampler.tag != tag) return;
+      sampler.view.times = times;
+      sampler.view.positions = positions;
+      sampler.view.velocities = velocities;
+      sampler.view.effort = effort;
+      sampler.accelerations = accelerations;
+    };
+    point(active_);
+    point(pending_);
+    for (FadeNode& node : fade_.nodes) point(node.sampler);
+  }
+
   // The command of the last tick, one value per joint in the trajectory's order.
   const double* position() const { return position_.data(); }
   const double* velocity() const { return velocity_.data(); }
@@ -409,6 +441,11 @@ class JointTrajectoryController {
     worst_joint_ = -1;
     worst_error_ = 0.0;
     status_ = Status::kRunning;
+  }
+
+  static bool fault(SubmitResult* result) {
+    result->reason = static_cast<int>(Refusal::kFault);
+    return false;
   }
 
   static void fill(SubmitResult* result, const StartMismatch& mismatch) {
@@ -483,15 +520,17 @@ class JointTrajectoryController {
     }
     if (has_tolerance_) {
       if ((state & kStatePositionsOk) == 0) return (state & kStateCheckOk) != 0 ? kTickStatePositions : kTickStateCheck;
-      guard(measured);
+      return guard(measured, state);
     } else if ((state & kStateCheckOk) == 0) {
       return kTickStateCheck;
     }
     return 0;
   }
 
-  // Path tolerance: any joint off the path (or a NaN measurement) aborts and latches the hold.
-  void guard(const double* measured) {
+  // Path tolerance: any joint off the path (or a NaN measurement) aborts and latches the hold. Returns 0, or the
+  // TickError where the Python's raises: numpy in the subtraction (nothing aborted), or the hold it cannot build
+  // (aborted, no hold, no event).
+  int guard(const double* measured, int state) {
     JointVector error{};
     std::array<bool, kMaxJoints> off_path{};
     bool any_off = false;
@@ -503,12 +542,15 @@ class JointTrajectoryController {
       off_path[joint] = !(error[joint] <= tolerance_[joint]);  // a NaN measurement counts as off the path
       any_off = any_off || off_path[joint];
     }
-    report_numpy(kNpSubtract, flags);  // np.abs(position - measured)
-    if (!any_off) return;
+    report_numpy(kSitePathGuard, kNpSubtract, flags);  // np.abs(position - measured)
+    if (python_effects.fault != 0) return kTickFault;
+    if (!any_off) return 0;
     const int worst = worst_of(joints_, error.data(), off_path.data());
     worst_joint_ = worst;
     worst_error_ = error[static_cast<std::size_t>(worst)];
     status_ = Status::kAborted;
+    // WHY before the hold: the Python's _abort sets status and message, then builds the hold's ServoCommand.
+    if ((state & kStateHoldRaises) != 0) return kTickHoldRaises;
     // WHY latched once, not re-read each tick: re-latching at the measured (sagging) pose walks the arm down
     // one sag per tick (bam_homing H3). Feed-forward 0 as bam_controllers v1's fault hold.
     for (std::size_t joint = 0; joint < joints_; ++joint) {
@@ -518,6 +560,7 @@ class JointTrajectoryController {
       effort_[joint] = 0.0;
     }
     hold_latched_ = true;
+    return 0;
   }
 
   // This tick the active trajectory went done or aborted: say so, once.

@@ -23,17 +23,21 @@ ship inside the package; the first build writes `librobot_controllers_jtc-<hash>
 keyed by the sources and flags so an edit rebuilds. `$ROBOT_CONTROLLERS_JTC_LIB` points at a library built
 elsewhere (the CMake build in `cpp/CMakeLists.txt`).
 
-What the Python law does beside its numbers is the twin's too (CONTRACT amendment 11): the law records where the
-Python would raise (an IndexError out of the sampler at a NaN time, the float power of a very short or very long
-blend) and which numpy operations would warn, and this adapter raises and warns from that record (`numpy.geterr()`
-decides warn, raise, ignore, as for numpy itself). The measured state is read where the Python law reads it: a
-state that cannot be read raises after the clock, the switch and the sample, as the Python tick does.
+What the Python law does beside its numbers is the twin's too (CONTRACT amendments 11 and 12): the law reports
+where the Python would raise (an IndexError out of the sampler at a NaN time, the float power of a very short or
+very long blend), and every numpy operation that raises a floating-point flag goes, as it happens, to a sink
+this adapter installs (`numpy_effect`), which does what numpy does under the caller's `numpy.errstate` and
+warning filters: warn from the Python law's own line, print, call, log, or raise. When that raises, the law stops
+right there, as the Python law stops at the ufunc, so the state left behind is the Python's. The measured state
+is read where the Python law reads it: a state that cannot be read raises after the clock, the switch and the
+sample, as the Python tick does.
 """
 
 from __future__ import annotations
 
 import ctypes
 import hashlib
+import importlib
 import itertools
 import math
 import os
@@ -66,7 +70,7 @@ INCLUDE_DIR = CPP_DIR / "include" / "robot_controllers"
 HEADER = INCLUDE_DIR / "joint_trajectory_controller.hpp"
 SHIM = CPP_DIR / "jtc_capi.cpp"
 ABI_VERSION = 1
-FEATURES = 3  # rc_jtc_features(): contract v2, and the Python law's effects (amendment 11)
+FEATURES = 4  # rc_jtc_features(): contract v2, the Python law's effects (11), numpy's errors as they happen (12)
 # WHY these flags: -ffp-contract=off keeps (1 - w) * a + w * b free of fused multiply-adds, so the samples
 # round exactly as numpy's; -O2 without -ffast-math keeps IEEE semantics (NaN measurements must stay NaN).
 COMPILE_FLAGS = ("-std=c++17", "-O2", "-fPIC", "-shared", "-ffp-contract=off", "-fno-fast-math")
@@ -88,9 +92,10 @@ _REASONS = (
 )
 _DEFERRED_ERROR = 7
 _FAULT = 8
-_TICK_STATE_CHECK, _TICK_STATE_POSITIONS, _TICK_FAULT = -3, -4, -5
+_TICK_STATE_CHECK, _TICK_STATE_POSITIONS, _TICK_FAULT, _TICK_HOLD_RAISES = -3, -4, -5, -6
 _EFFECTS = 16  # rc_jtc_tick4: the effects block was written
-_STATE_CHECK_OK, _STATE_POSITIONS_OK = 1, 2
+_STATE_CHECK_OK, _STATE_POSITIONS_OK, _STATE_HOLD_RAISES = 1, 2, 4
+_STATUS_CODES = {"running": 0, "done": 1, "aborted": 2}  # anything else written: 3
 _EFFECTS_CAPACITY = 512  # PythonEffects::kCapacity
 _EVENT_KINDS = ("activated", "replaced", "refused", "done", "aborted")
 _QUANTITIES = ("position", "velocity")
@@ -154,47 +159,138 @@ _NUMPY_OPS = (
 _NUMPY_FLAGS = ((1, "divide", "divide by zero"), (2, "over", "overflow"), (4, "under", "underflow"), (8, "invalid", "invalid value"))
 
 
+# The Python law's lines numpy warns from (robot_controllers::NumpySite, in order): (module, a piece of the line).
+_NUMPY_SITES = (
+    ("robot_controllers.controllers._sampling", "position = keep * positions[lower] + weight * positions[upper]"),
+    ("robot_controllers.controllers._sampling", "velocity = (positions[upper] - positions[lower]) / span"),
+    ("robot_controllers.controllers._sampling", "velocity = keep * velocities[lower] + weight * velocities[upper]"),
+    ("robot_controllers.controllers._sampling", "keep * effort[lower] + weight * effort[upper]"),
+    ("robot_controllers.controllers._switching", "weight = (time - times[lower]) / (times[lower + 1] - times[lower])"),
+    ("robot_controllers.controllers._switching", "return (1.0 - weight) * accelerations[lower]"),
+    ("robot_controllers.controllers._switching", "span = times[lower + 1] - times[lower]"),
+    ("robot_controllers.controllers._switching", "return (trajectory.velocities[lower + 1] - trajectory.velocities[lower])"),
+    ("robot_controllers.controllers._switching", "position, effort = position + self.shift[0], effort + self.shift[1]"),
+    ("robot_controllers.controllers._switching", "keep * old_position + weight * position,"),
+    ("robot_controllers.controllers._switching", "keep * old_velocity + weight * velocity +"),
+    ("robot_controllers.controllers._switching", "keep * old_effort + weight * effort,"),
+    ("robot_controllers.controllers._switching", "error = np.abs(start - expected)"),
+    ("robot_controllers.controllers._switching", "shift=(position - kept_position, effort - kept_effort)"),
+    ("robot_controllers.controllers._switching", "(1.0 - weight) * old_acceleration"),
+    ("robot_controllers.controllers._switching", "+ weight * acceleration"),
+    ("robot_controllers.controllers._switching", "+ 2.0 * (slope / fade.duration_s) * (velocity - old_velocity)"),
+    ("robot_controllers.controllers._switching", "+ (curvature / fade.duration_s**2) * (position - old_position)"),
+    ("robot_controllers.controllers.joint_trajectory", "error = np.abs(position - measured)"),
+)
+_site_locations: list[tuple[str, int, str, dict]] = []
+
+
+def _site(site: int) -> tuple[str, int, str, dict]:
+    """(filename, line, module name, module globals) of the Python law's line for NumpySite `site`. WHY the law's
+    own line: numpy warns from the frame running the ufunc, and the warning filters ("default", "module", "once",
+    a `module=` filter) decide by that place."""
+    if not _site_locations:
+        for module_name, piece in _NUMPY_SITES:
+            module = importlib.import_module(module_name)
+            filename = module.__file__ or module_name
+            line = 0
+            try:
+                lines = Path(filename).read_text().splitlines()
+            except OSError:
+                lines = []
+            # A line that begins with the piece first (a continuation line), then one that holds it.
+            for test in (lambda text: text.strip().startswith(piece), lambda text: piece in text):
+                line = next((number for number, text in enumerate(lines, start=1) if test(text)), 0)
+                if line:
+                    break
+            _site_locations.append((filename, line, module_name, vars(module)))
+    return _site_locations[site]
+
+
+def numpy_effect(site: int, op: int, flags: int) -> None:
+    """What numpy does after one ufunc call that raised `flags` (NumpyFlag bits), under the caller's
+    `numpy.geterr()`: for each kind in numpy's order (divide by zero, overflow, underflow, invalid value) ignore,
+    warn (a RuntimeWarning from the Python law's line), print to the C stderr, call or log the errcall, or raise
+    FloatingPointError. A warning filter that makes the warning an error raises it here, as in numpy."""
+    modes = np.geterr()
+    operation = _NUMPY_OPS[op]
+    for bit, key, words in _NUMPY_FLAGS:
+        if not flags & bit:
+            continue
+        mode = modes[key]
+        if mode == "ignore":
+            continue
+        message = f"{words} encountered in {operation}"
+        if mode == "raise":
+            raise FloatingPointError(message)
+        if mode == "call":
+            np.geterrcall()(words, bit)  # type: ignore[misc]
+        elif mode == "log":
+            np.geterrcall().write(f"Warning: {message}\n")  # type: ignore[union-attr]
+        elif mode == "print":
+            os.write(2, f"Warning: {message}\n".encode())  # numpy's fprintf(stderr, ...)
+        else:
+            filename, line, module_name, module_globals = _site(site)
+            registry = module_globals.setdefault("__warningregistry__", {})
+            warnings.warn_explicit(message, RuntimeWarning, filename, line, module_name, registry, module_globals)
+
+
+_raised = threading.local()  # the exception the sink caught, per thread, until the C++ call returns
+
+
+def _numpy_sink(site: int, op: int, flags: int) -> int:
+    try:
+        numpy_effect(site, op, flags)
+        return 0
+    except BaseException as error:  # raised by the adapter once the law has stopped where Python's raised
+        _raised.error = error
+        return 1
+
+
+NUMPY_SINK = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint)
+_SINK = NUMPY_SINK(_numpy_sink)  # kept alive for the process: both libraries call it
+
+
 def replay_effects(effects: _Effects) -> None:
-    """Warn (or raise, as `numpy.geterr()` says) for each numpy call the law recorded, then raise where the
-    Python law raised. WHY replayed here: the C++ computes the same IEEE doubles in silence; numpy reports them
-    through warnings and `errstate`, which a caller may turn into errors (`python -W error`)."""
-    entries = effects.entries
-    count = effects.fault_at if effects.fault else effects.count
-    if count:
-        modes = np.geterr()
-        for index in range(count):
-            entry = entries[index]
-            operation = _NUMPY_OPS[entry >> 8]
-            for bit, key, words in _NUMPY_FLAGS:
-                if not entry & bit:
-                    continue
-                mode = modes[key]
-                if mode == "ignore":
-                    continue
-                message = f"{words} encountered in {operation}"
-                if mode == "raise":
-                    raise FloatingPointError(message)
-                if mode == "call":
-                    np.geterrcall()(words, bit)  # type: ignore[misc]
-                elif mode == "log":
-                    np.geterrcall().write(f"Warning: {message}\n")  # type: ignore[union-attr]
-                elif mode == "print":
-                    print(f"Warning: {message}")
-                else:
-                    warnings.warn(message, RuntimeWarning, stacklevel=3)
+    """Raise where the Python law raised in the call that wrote `effects` (its numpy warnings were already
+    given, as they happened, by the sink)."""
     if effects.fault:
         raise_fault(effects.fault, effects.fault_value)
 
 
 def raise_fault(fault: int, value: float) -> None:
     """Raise what the Python law raises there, by doing what it does (so the class and message are its own)."""
-    if fault == 1:
+    if fault == 4:  # a numpy call the caller's error state made raise: the sink kept the exception
+        error = getattr(_raised, "error", None)
+        _raised.error = None
+        if error is not None:
+            raise error
+    elif fault == 1:
         [value][1]  # noqa: B018  # bisect_right(times, nan) runs off the end: IndexError
     elif fault == 2:
         0.0 / value**2  # noqa: B018  # the square underflowed to 0: ZeroDivisionError
     elif fault == 3:
         value**2  # noqa: B018  # the float power overflows: OverflowError
     raise RuntimeError(f"the C++ law reported fault {fault} ({value!r}) where the Python law raises")
+
+
+def hold_error(raw: object, names, rest: np.ndarray, max_effort) -> Exception | None:
+    """What building the Python law's hold from the measured position `raw` raises, if anything (its _abort:
+    ServoCommand(position=np.array(measured, dtype=np.float64), ...)). Only a position that is not one value per
+    joint can fail, so only that is tried."""
+    values = raw if isinstance(raw, np.ndarray) else None
+    if values is not None and values.shape == (len(names),):
+        return None
+    try:
+        ServoCommand(
+            name=names,
+            position=np.array(raw, dtype=np.float64),
+            velocity=rest,
+            feedforward_effort=rest,
+            max_effort=max_effort,
+        )
+    except Exception as error:
+        return error
+    return None
 
 
 def joint_vector(raw: object, count: int) -> np.ndarray:
@@ -277,6 +373,7 @@ def load_library() -> ctypes.CDLL:
         if not hasattr(library, "rc_jtc_features") or library.rc_jtc_features() < FEATURES:
             raise RuntimeError(f"{path} predates contract v2 (no rc_jtc_features() >= {FEATURES}); rebuild it")
         _declare(library)
+        library.rc_jtc_set_numpy_sink(_SINK)
         if (
             library.rc_jtc_event_size() != ctypes.sizeof(_Event)
             or library.rc_jtc_submit_result_size() != ctypes.sizeof(_SubmitResult)
@@ -346,6 +443,13 @@ def _declare(library: ctypes.CDLL) -> None:
              ctypes.POINTER(_SubmitResult), ctypes.POINTER(_Effects)],
             integer,
         ),
+        "rc_jtc_set_numpy_sink": ([NUMPY_SINK], None),
+        "rc_jtc_set_active_name": ([pointer, longlong], None),
+        "rc_jtc_set_status": ([pointer, integer], None),
+        "rc_jtc_state_size": ([], size),
+        "rc_jtc_save": ([pointer, pointer], None),
+        "rc_jtc_restore": ([pointer, pointer], None),
+        "rc_jtc_rebind": ([pointer, longlong, pointer, pointer, pointer, pointer, pointer], None),
     }
     for name, (argtypes, restype) in signatures.items():
         function = getattr(library, name)
@@ -404,10 +508,13 @@ class JointTrajectoryControllerCpp:
         self._tick = self._library.rc_jtc_tick4
         self._effects = _Effects()
         self._effects_address = ctypes.addressof(self._effects)
-        self.status: Status = "running"
+        self._status: Status = "running"
         self.message = ""
+        # WHY plain attributes the adapter counts on: the Python law's are, and it adds 1 at every switch to
+        # whatever was written; `_law_input` is the law's own count the last time it was read.
         self.active_input = 0
-        self.active_name = ""
+        self._law_input = 0
+        self._active_name: object = ""
         self._blend = None
         self._sync_blend()
         self._load(trajectory, replace=False)
@@ -458,9 +565,37 @@ class JointTrajectoryControllerCpp:
         self._block = np.empty((3, len(names)))
         self._block_address = self._block.ctypes.data
         self._hold: ServoCommand | None = None
-        self.status = "running"
+        self._status = "running"
         self.message = ""
         self._forget_trajectories()
+
+    # --- attributes the Python law keeps as plain attributes and its law reads -----------------------------
+
+    @property
+    def status(self) -> Status:
+        return self._status
+
+    @status.setter
+    def status(self, value: Status) -> None:
+        """Written by the layer above (e.g. "running" to arm it again): the law compares it as the Python's does."""
+        self._status = value
+        try:
+            code = _STATUS_CODES.get(value, 3)  # type: ignore[call-overload]
+        except TypeError:
+            code = 3
+        self._library.rc_jtc_set_status(self._handle, code)
+
+    @property
+    def active_name(self) -> object:
+        return self._active_name
+
+    @active_name.setter
+    def active_name(self, value: object) -> None:
+        """Written by the layer above: the done and aborted events name the active trajectory by it."""
+        self._active_name = value
+        ref = next(self._ids)
+        self._refs[ref] = value
+        self._library.rc_jtc_set_active_name(self._handle, ref)
 
     def tick(self, state: JointState, dt: float) -> tuple[ServoCommand, dict[str, float]]:
         dt = check_dt(dt)
@@ -469,10 +604,15 @@ class JointTrajectoryControllerCpp:
         # The state is read here but its failures are raised where the law says the Python's raise: after the
         # clock, the switch and the sample (the Python law reads it in _command_at).
         address, read, check_error, positions_error = None, _STATE_CHECK_OK | _STATE_POSITIONS_OK, None, None
+        unbuildable = None
         if self._tolerance is not None:
             try:
-                measured = joint_vector(self._selector.positions(state), self._count)
+                raw = self._selector.positions(state)
+                measured = joint_vector(raw, self._count)
                 address = measured.ctypes.data
+                unbuildable = hold_error(raw, self._names, self._rest, self._max_effort)
+                if unbuildable is not None:
+                    read |= _STATE_HOLD_RAISES
             except Exception as error:
                 positions_error, read = error, _STATE_CHECK_OK
                 try:
@@ -494,15 +634,14 @@ class JointTrajectoryControllerCpp:
             if code == _TICK_STATE_POSITIONS:
                 replay_effects(self._effects)
                 raise positions_error  # type: ignore[misc]
+            if code == _TICK_HOLD_RAISES:  # aborted; the Python's hold of that position raised
+                raise unbuildable  # type: ignore[misc]
             if code == _TICK_FAULT:
                 replay_effects(self._effects)
             raise ValueError(f"dt must be finite and >= 0 s, got {dt!r}")
         if code & 4:  # switched to the pending trajectory
             self._adopt_active()
-        status = _STATUS[code & 3]
-        if status != self.status or code & 4:
-            self.status = status
-            self.message = self._message()
+        self._show_status(code & 3, bool(code & 4))
         position, velocity, effort = block
         if code & 8:  # the hold latched at the abort: the very same command object every tick
             if self._hold is None:
@@ -530,8 +669,9 @@ class JointTrajectoryControllerCpp:
         """Run `message` from now: its t = 0 is the next tick. Accepted in any status. A hard switch, never
         blended; a pending submit is dropped (a `replaced` event)."""
         self._load(message, replace=True)
+        self._law_input = self._library.rc_jtc_active_input(self._handle)
         self.active_input += 1
-        self.active_name = ""
+        self._active_name = ""  # the law's too
 
     # --- the next trajectory, handed over ahead of time (CONTRACT amendment 8) -----------------------------
 
@@ -608,10 +748,9 @@ class JointTrajectoryControllerCpp:
             ctypes.byref(result),
             ctypes.byref(effects),
         )
-        if effects.count or effects.fault:
-            if effects.fault:
-                self._refs.pop(name_ref, None)
-                self._refs.pop(text_ref, None)
+        if effects.fault:  # the Python law raised in its checks: nothing changed
+            self._refs.pop(name_ref, None)
+            self._refs.pop(text_ref, None)
             replay_effects(effects)
         if result.reason == _DEFERRED_ERROR:
             self._refs.pop(name_ref, None)
@@ -692,7 +831,7 @@ class JointTrajectoryControllerCpp:
     def diagnostics(self) -> dict[str, float | str]:
         return {
             "mode": self._mode,
-            "status": self.status,
+            "status": self._status,
             "clock_s": self.clock_s,
             "active_trajectory": self.active_input,
             "trajectory_end_s": self._library.rc_jtc_end_time(self._handle),
@@ -700,6 +839,44 @@ class JointTrajectoryControllerCpp:
             "implementation": self.implementation,
             "law_cpu_ns": int(self._library.rc_jtc_law_cpu_ns(self._handle)),
         }
+
+    # --- copies: copy.deepcopy and pickle, as the Python law's ----------------------------------------------
+
+    def __reduce__(self):
+        """A copy runs on from this state, on its own: the law's state as bytes, the trajectories it reads and the
+        adapter's own attributes (copy.deepcopy copies them, pickle carries them)."""
+        library = self._library
+        blob = ctypes.create_string_buffer(library.rc_jtc_state_size())
+        library.rc_jtc_save(self._handle, blob)
+        state = {key: value for key, value in self.__dict__.items() if key not in _NOT_COPIED}
+        next_id = next(self._ids)
+        self._ids = itertools.count(next_id + 1)
+        state["_ids"] = next_id
+        state["_trajectories"] = {tag: kept[0] for tag, kept in self._trajectories.items()}
+        return (_restore, (type(self), blob.raw, state))
+
+    def _attach(self, blob: bytes | None) -> None:
+        """A C++ law of its own (with `blob`'s state), the buffers the calls use, and the trajectories' arrays."""
+        library = self._library = load_library()
+        self._handle = library.rc_jtc_create()
+        if not self._handle:
+            raise MemoryError("rc_jtc_create returned null")
+        weakref.finalize(self, library.rc_jtc_destroy, self._handle)
+        self._events = (_Event * _EVENT_BACKLOG)()
+        self._result = _SubmitResult()
+        self._pending_name = ctypes.c_longlong()
+        self._pending_has_at = ctypes.c_int()
+        self._pending_at_s = ctypes.c_double()
+        self._tick = library.rc_jtc_tick4
+        self._effects = _Effects()
+        self._effects_address = ctypes.addressof(self._effects)
+        if blob is None:
+            return
+        library.rc_jtc_restore(self._handle, blob)
+        for tag, (_, arrays) in self._trajectories.items():
+            library.rc_jtc_rebind(self._handle, tag, *(_address(array) for array in arrays[:5]))
+        self._block = np.empty((3, self._count))
+        self._block_address = self._block.ctypes.data
 
     # --- internals -----------------------------------------------------------------------------------------
 
@@ -715,30 +892,37 @@ class JointTrajectoryControllerCpp:
 
     def _show_after_raise(self) -> None:
         """A tick raised part way: show what the Python law shows at that point (a switch it made, done)."""
-        if self._library.rc_jtc_active_input(self._handle) != self.active_input:
+        switched = self._library.rc_jtc_active_input(self._handle) != self._law_input
+        if switched:
             self._adopt_active()
-            self.status = _STATUS[self._library.rc_jtc_status(self._handle)]
-            self.message = self._message()
+        self._show_status(self._library.rc_jtc_status(self._handle), switched)
+
+    def _show_status(self, law_status: int, switched: bool) -> None:
+        """`status` and `message` from the law's status (3: what the caller wrote, untouched by the law)."""
+        if law_status == 3:
             return
-        status = _STATUS[self._library.rc_jtc_status(self._handle)]
-        if status != self.status:
-            self.status = status
+        status = _STATUS[law_status]
+        if status != self._status or switched:
+            self._status = status
             self.message = self._message()
 
     def _adopt_active(self) -> None:
-        """The law switched to the pending trajectory: show it."""
+        """The law switched to the pending trajectory: show it (the Python law adds 1 to `active_input`)."""
         self.trajectory = self._trajectories[self._library.rc_jtc_active_tag(self._handle)][0]
-        self.active_input = self._library.rc_jtc_active_input(self._handle)
-        self.active_name = self._refs[self._library.rc_jtc_active_name(self._handle)]
+        count = self._library.rc_jtc_active_input(self._handle)
+        for _ in range(count - self._law_input):
+            self.active_input += 1
+        self._law_input = count
+        self._active_name = self._refs[self._library.rc_jtc_active_name(self._handle)]
         self._hold = None
         self._forget_trajectories()
 
     def _message(self) -> str:
         """`message` as the Python law sets it, from the status the C++ law reports."""
-        if self.status == "done":
+        if self._status == "done":
             end = self._library.rc_jtc_end_time(self._handle)
             return f"trajectory ended at {end:.3f} s; holding its last sample"
-        if self.status == "aborted":
+        if self._status == "aborted":
             worst = self._library.rc_jtc_worst_joint(self._handle)
             error = self._library.rc_jtc_worst_error(self._handle)
             return _path_abort(self._names, worst, error, float(self._tolerance[worst]))
@@ -811,6 +995,25 @@ class JointTrajectoryControllerCpp:
         count = self._library.rc_jtc_live_refs(self._handle, refs, _LIVE_REFS)
         live = {0, *refs[:count]}
         self._refs = {ref: value for ref, value in self._refs.items() if ref in live}
+
+
+_NOT_COPIED = frozenset(
+    {
+        "_library", "_handle", "_events", "_result", "_pending_name", "_pending_has_at", "_pending_at_s", "_tick",
+        "_effects", "_effects_address", "_block", "_block_address", "_ids", "_trajectories",
+    }
+)
+
+
+def _restore(cls: type, blob: bytes, state: dict) -> JointTrajectoryControllerCpp:
+    """The copy `__reduce__` describes (also how pickle rebuilds it in another process of the same build)."""
+    controller = cls.__new__(cls)
+    trajectories = state.pop("_trajectories")
+    controller._ids = itertools.count(state.pop("_ids"))
+    controller.__dict__.update(state)
+    controller._trajectories = {tag: (trajectory, _trajectory_arrays(trajectory)) for tag, trajectory in trajectories.items()}
+    controller._attach(blob)
+    return controller
 
 
 def _path_abort(names: tuple[str, ...], worst: int, error: float, tolerance: float) -> str:

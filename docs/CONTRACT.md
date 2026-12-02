@@ -1178,3 +1178,47 @@ now the Python's behaviour:
    checks, `rc_bjtc_stage_branch2`, `rc_bjtc_stage_bad_triggers`, the setters, `rc_bjtc_backlog`, `rc_bjtc_raised_ref`;
    `rc_bjtc_abi_version()` stays 1 (the PlanCheck `branch` field now carries the branch's name reference). The
    effects record is a `thread_local` in the headers; a C++ caller that never reads it pays a few comparisons a tick.
+
+## Amendment 12 (2026-12-02: the C++ twins after breaker round 2; additive, amends 11 items 1 and 6)
+
+Breaker round 2 (the same two files, extended) found the twins raising, warning and copying differently from the
+Python laws. Each is now the Python's behaviour:
+
+1. **A numpy error stops the law where it stops the Python law** (replaces amendment 11 item 1's record and replay).
+   Every numpy ufunc call that raises a floating-point flag goes, as it happens, to a sink the adapters install once
+   per library (`rc_jtc_set_numpy_sink`, `rc_bjtc_set_numpy_sink`; `robot_controllers::NumpySink`), which does what
+   numpy does under the caller's `numpy.errstate` and warning filters: ignore, warn (a RuntimeWarning from the Python
+   law's own line, so "default" / "module" / "once" filters count as on the Python law), print to the C stderr, call
+   or log the errcall, or raise. When it raises, the law records `Fault::kNumpy` and stops at its next check, which
+   sits right after each numpy call that can be followed by a change of state (the path-tolerance subtraction, the
+   start and continuity checks of `submit`, `load`, `splice` and `arm_branch`): a tick, submit or plan that numpy made
+   raise changes nothing the Python's would not have. There is no record any more (no 512-call cap); `EffectsOut`
+   keeps its layout with `count` 0. Flags are numpy's own: overflow, invalid value (a signaling NaN operand included),
+   divide by zero, and underflow (a tiny product or quotient that was inexact, read from the FPU on that rare path).
+2. **Every public call of a header law starts with no fault** (`begin_law_call`): a prediction at NaN through the
+   header or the earlier C ABI no longer stops every later tick on the thread. A guard's or a trigger's callback runs
+   inside an `EffectsShield`, so what it does to other controllers through the header leaves the tick's fault alone.
+3. **Attributes the Python laws keep as plain attributes and their laws read:** the JTC twin's `status` (written, the
+   law compares it: `Status::kOther` for anything but the three), `active_name` (the done and aborted events carry
+   it) and `active_input` (counted on from what was written, +1 per switch); the branching twin's `status`,
+   `active_input` (a Python number counted on from the law's `starts`, never a C int), `time_s` written as an int (shown
+   and carried by events until a tick adds dt; `BranchingEvent::pad` marks it) and the continuity tolerances as None
+   (that check off), one value, or one per joint (numpy broadcasting; a shape it cannot broadcast raises numpy's own
+   error, `PlanError::kTolerance`).
+4. **Branching: after a load whose plan raised as its segment started**, the segment that runs on keeps its own start
+   time (`Segment::start_time`, read by the tick and `predicted_accel`), and a tick whose switch changes the joints
+   pauses (`kNeedState`) so the state is read for the joints now loaded, as Python's `_command_at` reads it. A trigger
+   is read where the Python reads it: `at_s` when its segment starts, `name` and `payload` as it fires (an int at_s
+   reaches the event as given).
+5. **A measured position that cannot make the hold** (one value for several joints, from a JointState look-alike):
+   off the path both laws mark themselves aborted and raise the hold's own ValueError, with no hold and no event
+   (`kStateHoldRaises`, tick codes -6 / -9).
+6. **More joints than 64** are refused with the JTC twin's ValueError by the branching twin too (`kSettings`).
+7. **Copies.** `copy.deepcopy` and `pickle` work on both twins as on the Python laws: the JTC law is trivially
+   copyable (`rc_jtc_save` / `rc_jtc_restore`, `rc_jtc_state_size`), the branching law serialises its plans by index
+   (`rc_bjtc_save` / `rc_bjtc_restore`), and `rc_jtc_rebind` / `rc_bjtc_rebind` point every sampler of a trajectory tag
+   at the copy's arrays. The bytes are for a library of the same build.
+8. **The C ABI only grows.** JTC: the calls above and `rc_jtc_set_active_name`, `rc_jtc_set_status`;
+   `rc_jtc_features()` is 4, `rc_jtc_abi_version()` stays 1. Branching: the calls above and `rc_bjtc_features()` (2),
+   `rc_bjtc_set_tolerance`, `rc_bjtc_set_time2`, `rc_bjtc_time_mark`, `rc_bjtc_set_status`, `rc_bjtc_starts`;
+   `rc_bjtc_abi_version()` stays 1. Every earlier symbol keeps its signature.
