@@ -95,6 +95,9 @@ TRACE_SCENES = ("belt", "item_early")
 TRACE_SPEEDS = (100.0, 200.0)
 TRACE_POSES = ("R1", "R2")
 TRACE_EXTRA = (("soft_z_07", "rigid_body_coulomb", "cruise"), ("torque_limit_z_10", "rigid_body_coulomb", "cruise"))
+TRACE_MANTISSA_BITS = 13  # float32 rounded to 13 of 23 mantissa bits (~4 significant digits) so 160 traces fit 4 MB
+SETTLED_FROM_S = 0.3  # press_settled_n: the median force over [touch + 0.3, touch + 0.5] s (added after the middle rung)
+SETTLED_TO_S = 0.5
 CHATTER_BEFORE_S = 0.05
 CHATTER_AFTER_S = 0.5
 LEDGER_DIGITS = 6
@@ -495,6 +498,13 @@ def explore_row(episode: ExploreEpisode, log: EpisodeLog, plant: ExplorePlant | 
             tips = touch.tip_z_m(np.asarray(log.q)[window], tool_z[window])
             metrics["belt_gap_mm"] = belt_gap_mm(t[window], tips, surface_z_m=pose.surface_z_m, start_s=band,
                                                  end_s=end_s)
+    # added after the middle rung (docs/force_limited_z.md, "Changes after the middle rung"): the force the spring
+    # settles at, which press_peak_n (a peak that still carries the first hit's ring-down) hides
+    metrics["press_settled_n"] = None
+    if base["touch_t"] is not None:
+        settle = (t >= base["touch_t"] + SETTLED_FROM_S - 1e-9) & (t <= base["touch_t"] + SETTLED_TO_S + 1e-9)
+        if settle.any():
+            metrics["press_settled_n"] = float(np.median(np.linalg.norm(np.asarray(log.contact_force)[settle], axis=1)))
     limit = FORCE_LIMIT_N.get(episode.controller)
     press = metrics.get("press_peak_n")
     metrics["press_over_fmax_n"] = None if limit is None or press is None else float(press) - limit
@@ -656,6 +666,7 @@ def summarize(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
 
                 per[f"{scene}|{speed:g}"] = {
                     "gear_load_ratio_max": worst("gear_load_ratio_max"), "press_peak_n": worst("press_peak_n"),
+                    "press_settled_n": worst("press_settled_n"),
                     "first_hit_peak_n": worst("first_hit_peak_n"), "reach_error_mm": worst("reach_error_mm"),
                     "belt_gap_mm": worst("belt_gap_mm"), "cap_hold_max_s": worst("cap_hold_max_s"),
                     "torque_rate_rms_nm_s": worst("torque_rate_rms_nm_s"),
@@ -814,6 +825,15 @@ def ledger(out: Path, *, wall_s: float | None = None, workers: int | None = None
     }
 
 
+def round_mantissa(values: np.ndarray, bits: int = TRACE_MANTISSA_BITS) -> np.ndarray:
+    """float32 `values` rounded to `bits` mantissa bits (round half up on the magnitude; NaN and inf kept)."""
+    values = np.ascontiguousarray(values, dtype=np.float32)
+    drop = 23 - int(bits)
+    raw = values.view(np.uint32)
+    rounded = ((raw + np.uint32(1 << (drop - 1))) & np.uint32((0xFFFFFFFF << drop) & 0xFFFFFFFF)).view(np.float32)
+    return np.where(np.isfinite(values), rounded, values).astype(np.float32)
+
+
 def assemble_traces(out: Path, path: Path, rate_hz: float) -> dict[str, Any]:
     """Every per-episode trace npz under <out>/traces into one npz (compressed), in `episodes()` order."""
     files = {}
@@ -828,7 +848,8 @@ def assemble_traces(out: Path, path: Path, rate_hz: float) -> dict[str, Any]:
     for name in ("time_ms", "force_n", "force_z_n", "tip_height_mm", "cmd_tip_height_mm", "cmd_torque_nm",
                  "ff_torque_nm", "felt_torque_nm", "gear_load", "at_cap", "pos_err_deg"):
         stacked[name] = np.stack([files[e.key][name][:length] for e in order])
-    stacked["time_ms"] = stacked["time_ms"].astype(np.float32)
+        if stacked[name].dtype == np.float32 and name != "time_ms":
+            stacked[name] = round_mantissa(stacked[name])
     stacked["worst_gear_load"] = np.array([float(files[e.key]["worst_gear_load"]) for e in order], dtype=np.float32)
     stacked["worst_drive"] = np.array([str(files[e.key]["worst_drive"]) for e in order])
     stacked["key"] = np.array([e.key for e in order])
@@ -840,6 +861,7 @@ def assemble_traces(out: Path, path: Path, rate_hz: float) -> dict[str, Any]:
     stacked["drives"] = np.array(FIVEBAR_JOINTS)
     stacked["rated_nm"] = np.array([FIVEBAR_GEAR_RATINGS[j].rated_nm for j in FIVEBAR_JOINTS], dtype=np.float32)
     stacked["rate_hz"] = np.array(rate_hz, dtype=np.float32)
+    stacked["mantissa_bits"] = np.array(TRACE_MANTISSA_BITS)
     path.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(path, **stacked)
     return {"path": str(path), "traces": len(order), "bytes": path.stat().st_size, "samples": length}
@@ -853,7 +875,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     go.add_argument("--out", type=Path, required=True)
     go.add_argument("--workers", type=int, default=3)
     go.add_argument("--no-traces", action="store_true")
-    go.add_argument("--rate-hz", type=float, default=1000.0)
+    go.add_argument("--rate-hz", type=float, default=500.0)
     book = sub.add_parser("ledger")
     book.add_argument("--out", type=Path, required=True)
     book.add_argument("--path", type=Path, default=Path("results/force_limited_z/results.json"))
@@ -862,7 +884,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     tr = sub.add_parser("traces")
     tr.add_argument("--out", type=Path, required=True)
     tr.add_argument("--path", type=Path, default=Path("results/force_limited_z/traces_compare.npz"))
-    tr.add_argument("--rate-hz", type=float, default=1000.0)
+    tr.add_argument("--rate-hz", type=float, default=500.0)
     args = parser.parse_args(argv)
     os.environ.setdefault("OMP_NUM_THREADS", "1")
     if args.command == "run":

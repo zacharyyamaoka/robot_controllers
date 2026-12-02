@@ -154,3 +154,16 @@ load and its drive. One file `results/force_limited_z/traces_compare.npz`, with 
 
 3 workers, rows streamed to a JSONL file as they finish (resumable), the ledger assembled from it; ledger under 2 MB,
 floats at 6 significant digits.
+
+## Changes after the middle rung (said here, not hidden)
+
+The middle rung (30 episodes, 2026-12-02) ran with the definition above unchanged. Two additions followed, neither
+changes a controller, a gate or the headline:
+
+1. **`press_settled_n`** (diagnostic, not gated): the median |F| over [touch + 0.3 s, touch + 0.5 s] (None without a
+   touch). WHY: `press_peak_n` (the frozen metric) peaks while the first hit still rings down, so it cannot show
+   whether a force-limited controller's spring settles near F_max; under `watch_lift` the window may already hold the
+   back-out's hold, under `none` it is the settled press.
+2. **Traces at 500 Hz, float32 rounded to 13 mantissa bits** (~4 significant digits, as the frozen study's traces):
+   measured on the middle rung's 15 traces, 160 traces are 12.5 MB at 1 kHz, 5.9 MB at 500 Hz, 3.3 MB at 500 Hz with
+   the rounding; the brief's limit is 4 MB.
