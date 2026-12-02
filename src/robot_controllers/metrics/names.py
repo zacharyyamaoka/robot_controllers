@@ -21,9 +21,11 @@ from typing import Literal
 # Zach 2026-11-11).
 # WHY "collision" (amendment 5, §5.6): how soon and how hard a hard stop is felt is its own question ("perhaps if
 # you want like to really optimize for less impact, or better collision detection", Zach 2026-11-20).
+# WHY "gear" (amendment 9, §9.5): what the gearboxes carry is its own question ("we want to protect our gear boxes..
+# so like what is the maximum force mabye the joints are feeling?", Zach 2026-12-02).
 Family = Literal[
     "tracking", "contact", "disturbance", "replanning", "timing", "health", "decomposition", "cost",
-    "sequence", "collision",
+    "sequence", "collision", "gear",
 ]
 Better = Literal["lower", "higher", "none"]
 
@@ -144,15 +146,55 @@ METRICS: tuple[MetricInfo, ...] = (
        "detected): the impact."),
     _m("collision_margin", "", "collision", "higher",
        "Largest residual during contact / the threshold: how clearly the stop stands out from free motion."),
+    # the touch ladder (amendment 9, §9.5; metrics.touch): touch = the first plant sample in contact, F = |contact
+    # force| (the magnitude: a post is struck sideways, its normal is horizontal)
+    _m("first_hit_peak_n", "N", "contact", "lower",
+       "Largest |contact force| over [touch, touch + 30 ms]: the first hit, set by the touch speed and the mass "
+       "behind the tip. None without a touch."),
+    _m("press_peak_n", "N", "contact", "lower",
+       "Largest |contact force| over (touch + 30 ms, touch + 0.5 s]: the press after the hit, set by the stiffness "
+       "and the torque cap. None without a touch or a sample in that window."),
+    _m("touch_speed_mm_s", "mm/s", "contact", "none",
+       "The true tool's 3-D speed over the step into the touch (context, not a score). None without a touch."),
+    _m("overtravel_mm", "mm", "contact", "lower",
+       "How far the reference ran past the point of touch into the obstacle (along the hardest contact's "
+       "normal), floored at 0. None without a touch or a reference."),
+    _m("gear_load_ratio_max", "", "gear", "lower",
+       "Largest |gear torque| / the drive's rated gear torque, worst drive. None without gear torque."),
+    _m("gear_momentary_ratio_max", "", "gear", "lower",
+       "Largest |gear torque| / the drive's momentary (emergency) gear limit, worst drive. None without gear "
+       "torque."),
+    _m("cap_hold_max_s", "s", "health", "lower",
+       "Longest unbroken stretch with one drive at its torque cap. 0 when none reached its cap."),
+    _m("force_release_s", "s", "contact", "lower",
+       "From the contact watch's stop until |contact force| stays under 5 N. None without a stop, or when it "
+       "never stays under 5 N."),
+    # the touch ladder, round 2 (amendment 9, §9.11.2): can a softened controller still reach the grasp height and the
+    # belt
+    _m("reach_error_mm", "mm", "contact", "lower",
+       "1000 x (mean tool site z over the last 100 ms of the trajectory - the planned final z): how far above its "
+       "plan the tool rests in free space (signed, + = above). None without a sample in that window."),
+    _m("belt_gap_mm", "mm", "contact", "lower",
+       "1000 x (lowest claw tip z from the band top to the trajectory's end - the belt's top): <= 0 means the tip "
+       "reached the belt; a row that never touched has a positive gap. None without a sample there."),
 )
 
 BY_NAME: dict[str, MetricInfo] = {m.name: m for m in METRICS}
+
+# Per-drive metrics (amendment 9, §9.5): keys `<name>.<joint>` in `metrics.touch.touch_metrics`' dict, one per drive
+PER_JOINT_METRICS: tuple[MetricInfo, ...] = (
+    _m("gear_peak_nm", "N·m", "gear", "lower", "Largest |gear torque| on this drive over the run."),
+    _m("gear_load_ratio", "", "gear", "lower", "gear_peak_nm / this drive's rated gear torque."),
+    # round 2 (§9.11.2): which drive sat at its cap, and for how long (cap_hold_max_s is their max)
+    _m("cap_hold_s", "s", "health", "lower", "Longest unbroken stretch with this drive at its torque cap. 0 when it "
+       "never reached it."),
+)
 if len(BY_NAME) != len(METRICS):
     raise RuntimeError("duplicate metric names")
 
 FAMILIES: tuple[Family, ...] = (
     "tracking", "contact", "disturbance", "replanning", "timing", "health", "decomposition", "cost",
-    "sequence", "collision",
+    "sequence", "collision", "gear",
 )
 
 

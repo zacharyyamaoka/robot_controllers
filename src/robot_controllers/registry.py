@@ -52,6 +52,25 @@ CONTROLLERS: tuple[ControllerSpec, ...] = (
         implementation="cpp",
     ),
     ControllerSpec(
+        name="compliant_trajectory_controller",
+        title="Compliant trajectory controller",
+        box=JOINT_TRAJECTORY,
+        runs_on="board",
+        summary="The joint trajectory controller's law on the trajectory's plain path, plus the stiffness, damping "
+        "and torque cap the trajectory plans per sample (a CompliantJointTrajectory) in every command, so a touch "
+        "can be planned soft; a plain trajectory gets the joint trajectory controller's commands exactly.",
+        target="robot_controllers.controllers.compliant_trajectory:CompliantTrajectoryController",
+        config_target=f"{_JT}:JointTrajectoryConfig",
+        prior_art=(
+            "ros2_control joint_trajectory_controller",
+            "moteus per-command kp_scale / kd_scale",
+            "bam_ws fullarm_jtc (per-frame kp_scale / kd_scale)",
+        ),
+        # WHY this box (amendment 9.2; Zach, 2026-11-12: same input and output types = the same black box): the
+        # compliant type reduces to a JointTrajectory (nominal()), so it is a richer message into the JTC's box
+        variant_of="joint_trajectory_controller",
+    ),
+    ControllerSpec(
         name="tape_feeder",
         title="Tape feeder",
         box=JOINT_TRAJECTORY,

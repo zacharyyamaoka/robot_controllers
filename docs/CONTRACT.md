@@ -1058,3 +1058,640 @@ its open details are tabled in `tests/test_acceptance_submit_README.md`. Round 2
 at the boundary, an abort dropping the pending trajectory, and the two differences from stock above. The builder's own
 cases (overlapping fades and their bound, the prediction during a fade, aborts and the pending slot) are
 `tests/test_joint_trajectory_submit.py`.
+
+
+## Amendment 9 (2026-12-02: a trajectory that carries stiffness, its controller, and the five-bar touch ladder; additive; ruler written before the build)
+
+Zach, 2026-12-02 (Daily Note, "Turning off the descent guard"): *"Concretely I think this is just about having another
+controller we can use beside the JTC. And then we can have JointTrajectory Type that aloows for these stiffness
+information to be added. That bigger type of message we can always reduce to the normal joint trajectory one."* ·
+*"we want to protect our gear boxes.. so like what is the maximum force mabye the joints are feeling? the normal
+contact force is good to proect the obejcts in contact."* · *"Success means we have done the nessary things so its safe
+to turn off the descent guard and we are now able to robustly pick faster!"*
+
+Why (vault: `Projects/BAM Robotics/Notes/Turning Off the Descent Guard — Sharpened Thinking and Plan (2026-12-02).md`,
+rung 1 of its plan): the first hit of a touch is set by touch speed and the mass behind the tip, and no controller
+changes it; the press after it is set by stiffness and the torque cap, which this controller sets; the gear torque
+follows from both. This amendment builds the type's player and the sim that measures all three on the five-bar, side by
+side with the JTC as deployed. Nothing here touches hardware.
+
+### 9.1 The type (robot_msgs, its own ruler)
+
+`robot_msgs.trajectory.CompliantJointTrajectory`, specified and tested in robot_msgs (branch
+`claude/compliant-trajectory`, `tests/test_compliant_joint_trajectory.py`, `docs/DESIGN.md` "Compliant joint
+trajectory"). What this package relies on: it wraps a `JointTrajectory` (`trajectory`; `nominal()` returns it
+untouched); optional per-sample, per-joint `stiffness` (N·m/rad), `damping` (N·m·s/rad), `max_effort` (N·m), each
+`(N, J)`; a `None` column = the board's configured value, a NaN cell = that joint's board default at that sample, as
+`ServoCommand`; `gains_at(t, extrapolate=)` → `(stiffness, damping, max_effort)`, each `(J,)` or `None`, linear between
+samples, a sample's own value at a sample time, NaN strictly between two samples when either neighbour is NaN.
+
+### 9.2 `compliant_trajectory_controller` (`controllers/compliant_trajectory.py`)
+
+- `CompliantTrajectoryController(message, config)`, `message` a `CompliantJointTrajectory` or a plain
+  `JointTrajectory`; `config` a **`JointTrajectoryConfig`** (the JTC's own: path tolerance, `max_effort_nm`, the submit
+  checks, `blend_s`; no new field).
+- **The law is the JTC's, exactly**: the same clock (`TrajectoryClock`), sampler (`TrajectorySampler` on `nominal()`),
+  hold at rest after the end, path-tolerance abort and hold, `replace_input`, `submit` (amendment 8: `at_s`, the
+  checks, the pending slot, `blend_s`, `predicted_state`, `status`, `clock_s`, `time_remaining_s`, `active_name`,
+  `pending`, `drain_events`), the same refusals for the same inputs. A submit or `replace_input` takes either type; a
+  `CompliantJointTrajectory` is checked as its `nominal()` is. The JTC has no lookahead or velocity mode (those are
+  `LayoutController`'s, amendments 3-4), so neither has this one.
+- **Plus, each tick, the three columns into the command.** With `s` the time the JTC samples the active trajectory at
+  (its own clock, the end held):
+  - `stiffness`, `damping` = `gains_at(s, extrapolate="clamp")` of the active trajectory; a column it does not carry is
+    `None` in the command (the board's configured gains); a NaN cell goes out as NaN (that board's default).
+  - `max_effort` per joint, with `c` = the config's `max_effort_nm` (NaN when None) and `m` the column's sample: `m` where
+    `c` is NaN, `c` where `m` is NaN, `min(m, c)` where both are numbers. WHY min: the config's cap is the deployment's
+    safety cap and a trajectory may lower it, never raise it. With no column and `max_effort_nm=None` the field is
+    `None`, as the JTC sends.
+  - Columns are **not** faded: with `blend_s > 0` position, velocity and feed-forward fade exactly as amendment 8.5 says;
+    the columns are the newest active trajectory's from its switch tick on (sampled on its own clock). WHY: the type
+    does not know a board's default, so a NaN cell cannot be mixed; softening is always safe, and a planned ramp is the
+    trajectory's job.
+  - After the end: the last sample's columns, held with the position. After a path-tolerance abort: the hold command
+    carries the columns sampled at the abort tick (latched with the position).
+- **Parity gate (acceptance):** for a plain `JointTrajectory`, and for `CompliantJointTrajectory.plain(trajectory)`,
+  every `ServoCommand` equals `JointTrajectoryController`'s for the same input and config, field for field (`==`, NaN
+  equal to NaN, `None` only to `None`), tick for tick, with irregular dt, through `replace_input`, `submit` (with and
+  without `at_s`, with a blend, a refusal and a replacement), the end hold and a path-tolerance abort; and so are
+  `status`, `clock_s`, `pending`, `active_name`, `predicted_state`, every `Submission` and the drained events. With
+  columns, position, velocity and feed-forward still equal the JTC's on `nominal()` tick for tick.
+- **Registry:** `compliant_trajectory_controller`, box **`JointTrajectory → ServoCommand`**, `runs_on="board"`,
+  `variant_of="joint_trajectory_controller"`, `config_target` = `JointTrajectoryConfig`, prior art ros2_control
+  joint_trajectory_controller, moteus per-command kp/kd scale, bam_ws `fullarm_jtc` (per-frame `kp_scale` /
+  `kd_scale`). WHY this box (Zach's rule, 2026-11-12: same input and output types = the same black box): it takes every
+  `JointTrajectory` the box's rungs give it and must equal the JTC on all of them; the compliant type reduces to that
+  input (`nominal()`), so it is a richer message into the same box, not a new box. A box of its own would hold one
+  controller and no rung, and the "no contact, same tracking" question would have no ladder to answer it on. Every test
+  parametrized over the box's built controllers runs it.
+
+### 9.3 Five-bar contact on the bench (`bench/fivebar.py`, `bench/types.py`, `bench/plant.py` as needed)
+
+- **Scene.** `FivebarPlant.reset` accepts `Scene(belt=True, belt_speed_m_s=0.0, contact_stiffness_n_m=K,
+  contact_damping_n_s_m=B, extras={"contact": FivebarContact(...)})`:
+  - `FivebarContact(belt_top_z_m, item=None, post=None)`: a horizontal belt plane whose top face is at world
+    `belt_top_z_m`, not moving (a non-zero `belt_speed_m_s` raises `ValueError`: the touch ladder needs no moving belt);
+  - `ContactItem(center_xy_m, size_xy_m, height_m)`: a rigid box standing on the belt, its top at `belt_top_z_m +
+    height_m`, fixed to the world;
+  - `ContactPost(center_xy_m, radius_m, top_z_m)`: a vertical cylinder fixed to the world from the belt top up to
+    `top_z_m`;
+  - `scene.belt=True` without `extras["contact"]` raises `ValueError`; pushes stay refused; `Scene()` (no belt) is the
+    free plant of amendment 5, unchanged.
+- **Arm geoms.** The bare model has none; the plant adds, on a private copy, contact geoms for the claw (welded shut),
+  the claw's tip and the wrist links, sized from the bam_fb_v2 description's collision meshes (cite file and line). The
+  tip is ONE sphere (`CLAW_TIP_RADIUS_M`, its lowest point the claw's lowest point when it points down) so a flat surface
+  meets it at one point. Only arm-geom × scene-geom pairs collide (explicit `<pair>`s, `condim="1"`: frictionless, as
+  amendment 1.5's belt); the arm never collides with itself and the free model gains no constraint.
+  `FivebarPlant.tool_tip_below_site_m(q) -> float`: how far the tip sphere's lowest point is below the tool site at drive
+  angles q (m).
+- **Contact law in real units, calibrated and tested.** Every pair is calibrated as `arm.py`'s `ContactCalibration` does
+  (MuJoCo's negative solref is acceleration units: `solref = (-K (1 - d) diag, -B (1 - d) diag)`, `diag` read from a
+  probe contact of that pair, `solimp` d = 0.02), so one contact gives F = K·depth + B·depth rate. The item and the post
+  use the scene's K and B too. `plant.contact_calibration` records what was used.
+- **Readouts, every physics step** (`samples()`, and `EpisodeLog` gains the two optional fields, `None` on a log
+  without them):
+  - `contact_force` (N, 3): the total force the scene exerts on the arm, world frame (normal only: the pairs are
+    frictionless); `in_contact`: any arm–scene contact with a positive normal force; a `touch` event at the first;
+  - `contact_depth_m` (N,): the penetration of the contact carrying the largest normal force (0 without contact);
+  - `gear_torque` (N, J): **τ_gear = τ_motor − armature·q̈**, per drive, with τ_motor the board's applied torque of that
+    step (`tau`), armature the plant truth's (`FivebarTruth.armature_kg_m2`) and q̈ = (q̇ after the step − q̇ before it)
+    / dt, the drive's true velocity. Friction sits on the link side of the gear in this split (conservative for a shock),
+    as the archived `bam_impedance_controller` lane defined it (bam_ws `refs/archive/claude/bam-impedance-controller`,
+    `sim/gearbox.py`, `sim/loop.py` docstring; its `tests/test_gearbox.py` is the 1-DoF check ported here). The pure
+    function is `metrics.gear.gear_torque(motor_nm, armature_kg_m2, qd_before, qd_after, dt)`.
+- **Free flight is unchanged.** With `Scene()` every recorded sample (t, q, qd, tau, tool_pos, contact_force,
+  in_contact, at_cap) is what it was at `ccbdf3e`: a sha256 digest of a scripted open-loop 0.6 s episode was recorded
+  before the build (`tests/test_acceptance_compliant_fivebar.py`); the existing five-bar tests and ledgers stand
+  unmodified.
+
+### 9.4 Gear ratings (`bench/fivebar.py`: `FIVEBAR_GEAR_RATINGS`, `metrics/gear.py`: `GearRating`)
+
+`GearRating(rated_nm, momentary_nm, part, source)`, per drive:
+
+| drives | part (robotparts) | rating used for the load ratio | momentary limit | source |
+|---|---|---|---|---|
+| j1, j2, c1 | StepperOnline AD60 10:1 (`stepperonline-ad60-g10-d14`) | 18.0 N·m (max permissible) | 80.0 N·m (momentary permissible) | `/home/bam/robotparts/parts/stepperonline-ad60-g10-d14/part.py:40` and `:45` |
+| w1, w2, w3 | GIM4305-10 (`aifitlab-8541438771336`) | 1.05 N·m (rated, GDZ34 column) | 3.82 N·m (stall, GDZ34 column) | `/home/bam/robotparts/parts/aifitlab-8541438771336/part.py:59` and `:61` |
+
+The wrist gearbox has no published repeated-peak rating, so its load ratio uses the rated torque (plan note). The AD60
+states no rated (continuous) torque; its max permissible torque is the rating.
+
+### 9.5 Metrics (`metrics/names.py`; new family `gear`; `metrics/touch.py`: `touch_metrics(log, *, ratings, stop_t=None)`)
+
+Touch = the first plant sample with `in_contact`. F = |contact_force| (magnitude). Every value below is `None` ("not
+measured") when its input is missing, never 0, and a gate on a `None` fails.
+
+| name | unit | family | better | definition |
+|---|---|---|---|---|
+| `first_hit_peak_n` | N | contact | lower | max F over [touch, touch + 30 ms]. None without a touch. |
+| `press_peak_n` | N | contact | lower | max F over (touch + 30 ms, touch + 0.5 s]. None without a touch or without a sample in that window. |
+| `touch_speed_mm_s` | mm/s | contact | none | 1000 · |tool_pos[touch] − tool_pos[touch − 1]| / (t[touch] − t[touch − 1]) (3-D, the true tool). None without a touch or at sample 0. |
+| `overtravel_mm` | mm | contact | lower | n = the unit vector opposite the contact force at the sample of the largest F in [touch, touch + 0.5 s] (into the obstacle); 1000 · max over host ticks with sent_t ≥ touch of (ref_tool_pos − tool_pos[touch]) · n, floored at 0: how far the reference ran past the point of touch. None without a touch or without ref_tool_pos. |
+| `gear_load_ratio_max` | "" | gear | lower | max over drives of gear_peak / rated (§9.4). None without gear_torque. |
+| `gear_momentary_ratio_max` | "" | gear | lower | max over drives of gear_peak / momentary. None without gear_torque. |
+| `cap_hold_max_s` | s | health | lower | the longest unbroken run of plant samples with one drive at its cap (`at_cap`), × the physics dt, max over drives; 0.0 when no drive reached its cap. None without at_cap samples. |
+| `force_release_s` | s | contact | lower | given the watch's stop time (§9.6), the first sample time t* ≥ stop after which F < 5 N on every later sample, minus stop. None without a stop (reaction "none", or the watch never tripped) or when F never stays under 5 N. |
+
+Per drive (`PER_JOINT_METRICS`, keys `<name>.<joint>` in `touch_metrics`' dict): `gear_peak_nm` (N·m, gear, lower: max
+|gear_torque| over the run) and `gear_load_ratio` ("", gear, lower: that ÷ the drive's rated torque).
+
+WHY not reuse `contact_peak_n`: its definition is the same window, but it reads `contact_force[:, 2]`, the planar belt's
+normal (the planar plant adds friction along x). The touch ladder strikes a post sideways, whose normal is horizontal;
+`first_hit_peak_n` reads the magnitude. On a belt or item touch (frictionless pairs, force along +z) the two are equal.
+`episode_metrics` returns the new names too (None where the log cannot give them).
+
+### 9.6 The touch ladder (`bench/touch.py`, CLI `robot-controllers touch`, ledger `results/touch/results.json`), frozen before it runs
+
+> Round 2 (§9.11, 2026-12-02) supersedes this section's controllers, poses, reactions, enumeration and ledger shape;
+> the descent, band, transfer, IK, scenes' contact law, host and bus below stand unless §9.11 says otherwise.
+
+**Poses** (`TOUCH_POSES = ("P1", "P2", "P3")`, `touch_pose(name) -> TouchPose`). Let p_s and R_s be the tool site's world
+position and rotation at `STATION_HOME_Q`, and φ_s = atan2(p_s.y, p_s.x). Pose (r, Δφ, z) has its grasp point
+G = (r cos(φ_s + Δφ), r sin(φ_s + Δφ), z) and orientation R = Rz(Δφ)·R_s:
+
+| pose | r (m) | Δφ | z (m) |
+|---|---|---|---|
+| P1 | 0.30 | 0° | −0.56 |
+| P2 | 0.40 | +15° | −0.56 |
+| P3 | 0.35 | −15° | −0.60 |
+
+(Checked reachable within the joint ranges, vertical line 60 mm above to 10 mm below and the 100 mm transfer, on
+`ccbdf3e`'s model by the ruler author.) `TouchPose` carries `name`, `grasp_position_m` (G), `rotation` (R),
+`grasp_q`, `hover_q` (G + 50 mm in z) and `surface_z_m` = G.z − `tool_tip_below_site_m(grasp_q)`: the planned surface
+is where the tip touches when the tool site is at G.
+
+**IK.** Every joint vector of a touch trajectory solves the tool site's pose (position and R) by damped Gauss-Newton on
+the 6×6 pose Jacobian (finite differences of the closed-chain forward kinematics, central, 1e-7 rad), λ² = 1e-6, steps
+clipped to 0.05 rad, seeded by the previous sample's solution (the first by `STATION_HOME_Q`), converged to 1e-10
+(position m + rotation rad). Velocities: q̇ = J(q)⁻¹·(ṗ, 0); accelerations `np.gradient(q̇, t, edge_order=2)`; effort =
+`fivebar_feedforward("rigid_body")(q, q̇, q̈)`. Samples every 4 ms, end included, as `rungs.sample_tool_path`
+(`t[-1]` = the total); segments use `rungs.quintic` along the line, as `rungs.belt_segments` does.
+
+**The descent** (scenes free, belt, item_early; the same nominal for all three controllers and all three scenes at a
+pose and speed v): with S = G (the tool site when the tip is at the planned surface): hold 0.2 s at S + 50 mm·ẑ
+(hover); blend from rest to v over the 25 mm down to the **band top** S + 25 mm·ẑ (duration 2·0.025/v); cruise at v
+down to S (0.025/v); blend from v to rest over 10 mm to S − 10 mm·ẑ (2·0.010/v, aiming 10 mm below the surface as R3);
+hold 0.5 s. t_B = 0.2 + 2·0.025/v is when the reference crosses the band top.
+
+**The touch band**: from the band top (planned surface + 25 mm: the item excess 20 mm + the camera's budgeted top
+error 5 mm, `first_grasp.CAMERA_BUDGET_MM`) down to the end of the trajectory.
+
+**The transfer** (scene post): from the hover point H = S + 50 mm·ẑ, a horizontal straight line of 100 mm toward the
+base axis (u = −(H.x, H.y)/|(H.x, H.y)|), orientation R: hold 0.2 s; blend 0 → 340 mm/s over 30 mm; cruise 40 mm; blend
+to rest over 30 mm; hold 0.5 s. The post (radius 15 mm, top 300 mm above the belt) stands on that line, placed so that
+its surface first meets the arm's contact geoms when the reference tool site is 50 mm along the line (mid-cruise),
+computed from the geoms at R.
+
+**The joints that move the tool in z** (`z_joints(pose)`): at `grasp_q`, the drives j with |∂z_site/∂q_j| ≥ 0.25 ·
+max_j |∂z_site/∂q_j| (central differences of `fivebar.tool_position`, 1e-6 rad), in `FIVEBAR_JOINTS` order. One set per
+pose, for its whole trajectory.
+
+**The controllers** (`TOUCH_CONTROLLERS`), with kp, kd, cap = `fivebar_board_config()` (the deployed gains and caps),
+f(t) = 1 for t ≤ t_B − 0.06 s, linear from 1 to 0.3 over [t_B − 0.06, t_B] (three 50 Hz ticks), 0.3 after:
+
+- `jtc_deployed` (a): `joint_trajectory_controller` on the plain nominal (`touch_trajectory` returns a `JointTrajectory`).
+- `soft_z` (b): `compliant_trajectory_controller` on a `CompliantJointTrajectory`: for j ∈ z_joints, stiffness =
+  kp_j·f(t), damping = kd_j·√f(t) (the joint's damping ratio kept); every other joint NaN in both; no max_effort column.
+- `soft_z_capped` (c): (b) plus a max_effort column: for j ∈ z_joints, cap_j + λ(t)·(b_j(t) − cap_j) with λ = (1 − f)/0.7
+  and b_j(t) = min(cap_j, |g_j(q(t))| + 0.25·cap_j), g = `fivebar_feedforward("gravity")` at the sample's reference q
+  (gravity plus a margin of a quarter of the cap); every other joint NaN.
+- Each column is evaluated on the trajectory's own samples. In the post scene there is no band: (b) and (c) carry f = 1
+  (and the full caps) throughout, so they differ from (a) only in sending the deployed values explicitly. WHY kept: the
+  strike is the case the band does not cover, and G4 asks whether the watch alone protects the gears there.
+- Every controller runs with `JointTrajectoryConfig()` (no path tolerance, no config cap).
+
+**Host and bus**: `HostTiming(rate_hz=50, command_delay_s=0.0055, reply_delay_s=0.0015, include_compute=False)` (the
+twin's bus, amendment 5.8; compute off the send time so a rerun gives the same numbers); seed 0. Episode duration = the
+trajectory's + 0.5 s. Plant: `FivebarPlant()` (truth and deployed boards).
+
+**Scenes** (`TOUCH_SCENES`, `touch_scene(episode) -> Scene`), with K = stiffness × 1000 N/m and the contact damping B =
+2·0.3·√(K·1.6 kg) (a contact damping ratio of 0.3 on the plan note's median 1.6 kg behind the tip):
+`free` = `Scene()` (no contact); `belt` = the belt at `surface_z_m`; `item_early` = that belt plus a 60 × 60 mm item
+centred under G, 20 mm tall (its top 20 mm above the planned surface); `post` = the belt plus the post, K fixed at
+100 N/mm.
+
+**Reactions** (`REACTIONS`): `none` (the reference runs to its planned end: the worst case) and `watch`, the real pick
+code's contact watch (bam_ws-armhold `first_grasp.py:331-345`, `DESCENT_HEAD_REAL_STOP_S` 0.145 + one 20 ms tick):
+- residual at a host tick, per drive = |tau − tau_ff| of the plant sample the host read that tick (the board's applied
+  torque less the feed-forward it was adding);
+- `ContactWatch(thresholds_nm={"j2": 2.5, "c1": 2.5, "w1": 0.3, "w2": 0.3, "w3": 0.3}, hold_s=0.060,
+  arm_after_s=0.2)`, `update(wake_t, residual) -> trip time | None`: armed from wake 0.2 s (after the first hold); it
+  trips on the first tick at which some watched drive has been over its threshold on every tick since a tick t0 with
+  wake − t0 ≥ 0.060 s (1e-9 allowance): at 50 Hz the fourth tick in a row. It trips once;
+- the stop: on the first host tick with wake ≥ trip + 0.165 s the runner replaces the input with a one-sample hold at
+  the controller's `predicted_state(clock_s).position` (velocity 0, effort = the gravity feed-forward there; for (b) and
+  (c) a `CompliantJointTrajectory` carrying the columns sampled at that clock). Events `watch_trip` and `watch_stop`
+  (`"t"` = that tick's wake) go in the log; `stop_t` for `force_release_s` is the `watch_stop` time.
+
+**The enumeration** (`episodes()`; `TouchEpisode(controller, scene, speed_mm_s, stiffness_n_mm, pose, reaction)`, its
+`key` = `f"{controller}|{scene}|{speed:g}mm/s|{'-' or f'{stiffness:g}N/mm'}|{pose}|{reaction}"`), nested loops in this
+order: scene (`TOUCH_SCENES`) → pose → speed → stiffness → reaction → controller:
+
+| scene | speeds (mm/s) | contact stiffness (N/mm) | reactions | episodes |
+|---|---|---|---|---|
+| free | 10, 20, 50, 100, 200, 340 | — (None) | none | 3 × 6 × 3 = 54 |
+| belt | 10, 20, 50, 100, 200, 340 | 2.7, 20, 100 | none, watch | 3 × 6 × 3 × 3 × 2 = 324 |
+| item_early | 10, 20, 50, 100, 200, 340 | 2.7, 20, 100 | none, watch | 324 |
+| post | 340 (session speed) | 100 | none, watch | 3 × 3 × 2 = 18 |
+
+720 episodes. The belt stiffnesses are today's touch-off readings (2.7 and 20.5 N/mm, Dec 2) and the earlier studies'
+assumption (100 N/mm).
+
+### 9.7 Gates (provisional: the plan note's defaults, Zach's to change; `touch_gates(row, *, jtc_free_row=None)`)
+
+> Round 2 (§9.11.2, §9.11.8) adds G1b and G2b, judges G3 and G4 under `watch_lift`, and replaces the headline.
+
+| gate | rows | metric | op | value |
+|---|---|---|---|---|
+| G1 free space | free | `tool_p95_mm` | ≤ | 1.10 × the `jtc_deployed` row's at the same pose and speed (no JTC row, or its value None → not passed) |
+| G2 planned touch | belt | `first_hit_peak_n` | ≤ | 30 |
+| | | `gear_load_ratio_max` | ≤ | 0.6 |
+| G3 item 20 mm early | item_early | `press_peak_n` | ≤ | 30 |
+| | | `gear_load_ratio_max` | ≤ | 1.0 |
+| | | `cap_hold_max_s` | ≤ | 0.1 |
+| G4 post at session speed | post, reaction `watch` | `gear_momentary_ratio_max` | ≤ | 1.0 (every gear peak under its momentary rating; the wrist's under stall) |
+| | | `force_release_s` | ≤ | 0.2 |
+
+`touch_gates` returns the row's `GateResult`s as a tuple (`bench.types.judge`, so a None is "not measured" and fails); a post row
+under reaction `none` has none (reported, not gated). **The headline** (`safe_touch_speeds(rows)`, a key
+`f"{controller}|{stiffness:g}|{reaction}"` for every controller × belt stiffness × reaction): the highest listed speed s
+such that, at s and at every lower listed speed, every pose's `belt` row passes all of G2 and its `item_early` row
+passes all of G3; None when even 10 mm/s fails. WHY "and every lower": a safe speed that a slower touch fails is not
+safe. Exact parity (9.2) is the other half of G1.
+
+### 9.8 Outputs the builder produces
+
+> Round 2 (§9.11.7) moves the per-row traces out of the git ledger into a sidecar and changes the schema to `touch-2`.
+
+- **Ledger** `results/touch/results.json`, schema `robot-controllers/touch-1`, by the ledger rules of §5 (generated
+  block with commit, dirty, robot_msgs version and sha, plant, host, python, mujoco, date): `definition` (everything in
+  9.6 and 9.7 as data: poses, z_joints per pose, speeds, stiffnesses, scenes, reactions, the band, the ramp, the cap
+  margin, the watch, the ratings with sources, the gates), `rows` (one per episode in `episodes()` order: the episode's
+  fields and `key`, `metrics` = `touch_metrics` + `tool_p95_mm` + `tracking_p95_deg`, `gates` (`gate_rows`), `passed`,
+  `events`, `trace`), `summary` (`safe_touch_speed`, G1 per controller, G4 per controller), `outputs` (`report_html`,
+  `hero_video`: absolute paths). Trace per row at 1 kHz: `t`, `tool_force_n`, `tool_z_err_mm` (tool z − reference
+  tool z), `gear_ratio.<joint>` (gear torque ÷ rated, signed) for the six drives; floats to 4 significant digits.
+- **Report**: a self-contained HTML built by `docs/build_touch_report.py` into the main checkout's
+  `reports/touch-ladder-<date>.html` (media in `reports/media/`): per scene, the three controllers side by side as time
+  series on one shared time axis (aligned at touch) and shared scales: tool contact force, each drive's gear torque as
+  a fraction of its rating, tool z error; the safe-touch-speed table; G1 and G4 tables; a short muted looping hero video
+  (MP4 + GIF fallback) of one touch (belt, 20 N/mm, 100 mm/s, P1, reaction none) with the three controllers side by
+  side, rendered from the actual sim runs (MuJoCo offscreen), never a drawn animation.
+- Run once and commit the ledger. Sequential by default; `--workers` at most 2, `taskset -c 2-5,16,17` (amendment 5.10's
+  arm-powered rule binds).
+
+### 9.9 Write set and acceptance
+
+The builder writes `controllers/compliant_trajectory.py`, `registry.py` (one entry), `bench/fivebar.py`, `bench/types.py`
+(the two `EpisodeLog` fields), `bench/plant.py` and `bench/loop.py` as needed (a `CompliantJointTrajectory` script
+message: the reference is its `nominal()`), `bench/touch.py`, `bench/cli.py`, `metrics/names.py`, `metrics/gear.py`,
+`metrics/touch.py`, `metrics/episode.py`, `docs/build_touch_report.py`, `results/touch/`, its own tests, and robot_msgs'
+`CompliantJointTrajectory` on its branch (§9.1). **`tests/test_acceptance_compliant_*.py` are the ruler's, committed
+before the build and read-only to the builder** (a test it cannot pass is reported FAIL, with the reason). Landing needs
+robot_msgs' type on its `main` first (a version bump to 0.19.0 there) and this package's `robot-msgs>=0.19.0`; the path
+source already points at `../robot_msgs`.
+
+### 9.10 Open questions for the dispatcher (written with the ruler; none blocks the build)
+
+1. **Lookahead and velocity mode.** The brief says the law is the JTC's "same sampler, lookahead, velocity mode";
+   the JTC has neither (they are `LayoutController`'s). The contract takes the JTC as it is. The real arm's
+   `fullarm_jtc` samples 5.5 ms ahead; a compliant `LayoutController` (columns through `board_scheduled`) is the later
+   step if the study wants the deployed lookahead.
+2. **Gear rating of the wrist.** The GIM4305-10 page has two driver columns (GDZ34: 1.05 / 3.82 N·m; GDS34: 1.0 /
+   3.47 N·m). The table uses GDZ34 as robotparts records it; which driver the arm runs is not in robotparts.
+3. **The watch's residual.** Defined here as |applied − feed-forward| on the board sample the host read. The real
+   `ContactWatch` in bam_ws-armhold was not read line by line for this ruler (only its constants and the stop time); if
+   its residual differs (e.g. against a model torque, or filtered), the study's `watch` row should follow it.
+4. **The stop is a step.** The real arm's 0.145 s includes decelerating; here the reference freezes at trip + 0.165 s.
+   This is the earliest the real arm's reference stops, so it understates the real overtravel by the deceleration
+   distance (at most ~v·0.1 s / 2).
+5. **The post scene has no band.** (b) and (c) equal (a) there except for sending the deployed gains explicitly.
+   If Zach wants the transfer softened too, that is a fourth controller, not a change to these three.
+6. **Mass behind the tip for the contact damping** is the plan note's median (1.6 kg), not computed per pose.
+
+
+### 9.11 Amendment 9, round 2 (2026-12-02: five controllers, a reach gate, the real watch with its lift, real poses, the lookahead, a trajectory-speed sweep; additive; ruler written before the round-2 build)
+
+Round 1 (§9.6-§9.8, ruler `20b2df3`, build `c7a6d5f`, ledger `07e6a41`, four acceptance tests corrected in the round-2
+ruler's part A) stays as history; this section supersedes what it names and nothing else. Zach, 2026-12-02, on this
+controller's gate 2: *"make sure that we also are able to do like our speed sweeps on it and it tracks with low error"*,
+*"from 0.1 to 1"*.
+
+What round 1 found (ledger `07e6a41`, sim only): the JTC at deployed gains with the watch passes every gate up to 50
+mm/s; at 100 mm/s an item 20 mm early pins the wrist pitch drive w1 at its cap; soft z (×0.3) keeps w1 at its resting
+load on the early item at every speed but stalls above the belt in 21 of 54 belt rows (free rows: the tool rests 7-11
+mm above its planned end against the JTC's 0.6-4 mm) and worsens free-space tool error; `soft_z_capped` had
+`soft_z`'s verdict on all 240 of its rows (its banded cap, gravity + a quarter of the deployed cap, hardly bound); G4 could not
+pass because the round-1 stop freezes the reference and never lifts.
+
+`bench.touch.STUDY_ROUND = 2` marks a round-2 build (round-1 acceptance tests that pin round-1 constants skip on it and
+name their round-2 replacement); `SCHEMA = "robot-controllers/touch-2"`.
+
+#### 9.11.1 The controllers (`TOUCH_CONTROLLERS`, in this order)
+
+`("jtc_deployed", "soft_z_05", "soft_z_07", "cap_only", "soft_z_03")`. kp, kd, cap = `fivebar_board_config()`; the
+ramp, the band and `z_joints` are round 1's (§9.6); f_s(t) = 1 for t ≤ t_B − 0.06 s, linear from 1 to s over [t_B −
+0.06, t_B], s after; λ(t) = 0 for t ≤ t_B − 0.06, linear 0 → 1 over the same 60 ms, 1 after. Every column is evaluated
+on the trajectory's own samples; a joint a controller does not name is NaN in every column it carries.
+In the post scene there is no band, as round 1: f_s = 1 and λ = 0 throughout (the columns carry the deployed
+values).
+
+| controller | message | columns |
+|---|---|---|
+| `jtc_deployed` | the plain nominal (`JointTrajectory`) | none |
+| `soft_z_05`, `soft_z_07` | `CompliantJointTrajectory` | j ∈ z_joints: stiffness kp_j·f_s, damping kd_j·√f_s, s = 0.5 / 0.7; no max_effort column |
+| `cap_only` | `CompliantJointTrajectory` | **no stiffness or damping column** (the deployed gains, untouched); max_effort for j ∈ `cap_only_joints(pose)` = z_joints ∪ {w1} (`FIVEBAR_JOINTS` order): cap_j + λ·(b_j − cap_j), b_j(t) = min(cap_j, \|g_j(q(t))\| + m_j), g = `fivebar_feedforward("gravity")` at the sample's reference q |
+| `soft_z_03` | as `soft_z_05` with s = 0.3 | round 1's `soft_z`, exactly (the continuity reference) |
+
+`SOFT_FACTORS = {"soft_z_03": 0.3, "soft_z_05": 0.5, "soft_z_07": 0.7}`. **The cap margin** `CAP_ONLY_MARGIN_NM`:
+m = 4.0 N·m for j1, j2, c1 and 0.45 N·m for w1 (w2, w3 0.45 should the lever rule ever name them). Justified from the
+round-1 ledger (`07e6a41`, `jtc_deployed`, free rows, reaction none, the trace window from 50 ms before the planned
+touch to 0.5 s after it, |gear torque − its resting value at the window's end|): the largest departure from the resting
+load a free descent needed at ≤ 100 mm/s was 0.79 N·m on j1, 0.52 on j2, 0.28 on c1 and 0.10 on w1 (at 200 mm/s 1.0 /
+2.1 / 0.74 / 0.27; at 340 mm/s 1.9 / 6.6 / 2.0 / 0.52). m is ≥ 5× those at ≤ 100 mm/s, so the cap does not bind on a
+free descent there and a planned belt touch still reaches the surface (the stiffness, which set round 1's stall, is the
+deployed one); and m is 1.5-1.6× the watch's margins (2.5, 0.3 N·m, §9.11.3), so a press can still exceed the watch's
+margin before the cap clips it (a cap at gravity + the watch margin would hold the residual at the margin and the watch
+would never trip). On w1 the banded cap is ≈ 0.46 + 0.45 = 0.91 N·m (deployed 1.0174; rated 1.05): the drive round 1
+pinned. At 340 mm/s the cap can bind on j2 and w1 during the descent's last 25 mm: a finding, reported.
+`soft_z_capped` is dropped: round 1 gave it `soft_z`'s verdict on all 240 of its rows (its band cap, gravity +
+0.25·cap, sat above what the soft gains asked for).
+**Where `soft_z_03` runs:** the `free` and `belt` scenes, reaction `none` only (the two scenes that showed round 1's
+stall); nowhere else.
+
+#### 9.11.2 Reach: `reach_error_mm`, `belt_gap_mm`, gates G1b and G2b
+
+Pure functions in `metrics/touch.py`, metrics in `metrics/names.py` (family `contact`, better `lower`):
+
+- `reach_error_mm(t, tool_z_m, *, planned_z_m, end_s) -> float | None` = 1000 · (z̄ − planned_z_m), z̄ = the mean of
+  `tool_z_m` over the samples with end_s − 0.1 ≤ t ≤ end_s; signed (positive: resting above the plan); None with no sample in that
+  window. In a touch row (scene `free` only; None in every other scene): `tool_z_m` = the true tool site's z
+  (`EpisodeLog.tool_pos[:, 2]`), `planned_z_m` = the nominal's final tool z (G.z − 0.010), `end_s` = the nominal's last
+  time (the end of its 0.5 s end hold).
+- `belt_gap_mm(t, tip_z_m, *, surface_z_m, start_s, end_s) -> float | None` = 1000 · (min over start_s ≤ t ≤ end_s of
+  `tip_z_m` − surface_z_m); None with no sample there. In a touch row (scene `belt` only): tip_z = tool site z −
+  `tool_tip_below_site_m(q)` per plant sample, `surface_z_m` = the pose's, `start_s` = t_B (the band top), `end_s` = the
+  nominal's last time. ≤ 0 means the tip reached the belt; a row that never touched has a positive gap.
+
+Gates (`touch_gates`):
+
+| gate | rows | metric | op | value |
+|---|---|---|---|---|
+| G1b reach | free | `reach_error_mm` | ≤ | the `jtc_deployed` row's `reach_error_mm` at the same pose and speed + 2.0 (no JTC row or its value None → not passed, "not measured") |
+| G2b reached the belt | belt (every reaction) | `belt_gap_mm` | ≤ | 0.0 |
+
+WHY relative to the JTC, not the brief's absolute 2.0 mm: the deployed JTC itself rests 3.3-3.8 mm above its planned
+end on the free scene (measured by the ruler author on the round-1 build, P1, 10 and 100 mm/s; round 1's ledger shows
+the same at the planned surface: 0.6-4.0 mm), so an absolute 2.0 fails every controller and the headline would be
+None everywhere. The intended reading, "a controller that cannot reach the grasp height fails for that named reason",
+is that it rests more than 2 mm higher than the deployed controller does. Round 1's soft z rests 6-7 mm higher (fails);
+G1b names the reason ("G1b: rests N mm above the plan, the deployed JTC M mm"). A belt row that never touches fails G2b
+with its measured gap (and G2's `first_hit_peak_n` as "not measured"): never "not measured" alone.
+
+Every touch row also carries `touched` (bool: a sample with `in_contact`) and per-drive `cap_hold_s.<joint>` (the
+longest unbroken at-cap run of that drive, s; `cap_hold_max_s` is their max).
+
+#### 9.11.3 The watch as the real code runs it, and `watch_lift`
+
+Read line by line in bam_ws-armhold `src/dev/bam_rack_twin/bam_rack_twin/hardware/first_grasp.py` (`ContactWatch`
+5236-5372, `watched_loop` 5375-5399, `run_watched` 5460-5487, `back_out` 6623-6683, `_rise_line` 6441-6460, the
+contact trip 7361-7370, constants 245-246, 432-437, 455-459). **Open question 3 is answered: the real residual differs
+from round 1's** in four ways, and round 2 follows the real one:
+
+- **residual** at host tick k, per watched drive (j2, c1, w1, w2, w3; j1 is not watched) = the board's measured torque
+  in the sample the host read that tick (`tau` at the row `searchsorted(log.t, state_stamp − 1e-12)`) **minus the
+  feed-forward the host sent on the previous tick** (`cmd_feedforward[k − 1]`: "the torque answers the command before
+  it", `observe` 5321-5328, the wrist's `wrist_torque_less_ff` the same), **less a baseline**: the per-drive median of
+  the first `CONTACT_BASELINE_TICKS` = 10 residuals of the move (ticks 1-10; tick 0 has no previous command and is not
+  observed), which are never judged;
+- **margins** `CONTACT_MARGIN_FIVEBAR_NM` 2.5 (j2, c1), `CONTACT_MARGIN_WRIST_NM` 0.3 (w1-w3), on |residual|;
+- **judged only while the reference moves**: tick k is judged iff its trajectory time s_k (wake − the input's start)
+  is ≤ the nominal's end and |ż_ref(s_k)| ≥ `JUDGE_SPEED_FRACTION` 0.25 × max |ż_ref| over the nominal, ż_ref the
+  vertical speed of the nominal's tool path (`np.gradient` of `tool_position(nominal.positions)[:, 2]` on its 4 ms grid,
+  linear between samples); a path whose max |ż_ref| is under 1 mm/s (the post's horizontal transfer) has every tick up
+  to its end judged. `watch_judged(nominal, s) -> bool` in `bench/touch.py`. (The real code's `--descent-guard` / envelope modes judge from a start sample instead; round 2 runs
+  the default, as the guard-off pick would.) A tick not judged resets the count;
+- **debounce** `CONTACT_DEBOUNCE_TICKS` = 3: it trips on the **third** judged tick in a row with some watched drive over
+  its margin (round 1 tripped on the fourth). It trips once.
+
+`RealContactWatch(margins_nm=WATCH_MARGINS_NM, baseline_ticks=10, debounce=3)` in `bench/touch.py`, `observe(wake_t,
+residual_nm: Mapping[str, float], judged: bool) -> dict | None` (the trip record `{"t", "joints", "residual_nm"}` on the
+tick it trips, else None; residual_nm raw, the watch subtracts its baseline). `WATCH_MARGINS_NM = {"j2": 2.5, "c1": 2.5,
+"w1": 0.3, "w2": 0.3, "w3": 0.3}`.
+
+**Reaction `watch_lift`** (`REACTIONS = ("none", "watch_lift")`; round 1's `watch`, the freeze, stays runnable as the
+reference and is not enumerated). On the trip tick: event `watch_trip` (`"t"` = its wake, `"joints"`, `"residual_nm"`).
+On the next host tick (the first wake after the trip; the real tape ends at the trip and `back_out` holds where the arm
+is) the runner replaces the input with ONE plain `JointTrajectory` starting at that wake (event `watch_stop`, `"t"` =
+that wake = `stop_t`):
+
+1. **hold** `BACK_OUT_HOLD_S` = 0.2 s at q_m, the measured position of the state the host read that tick (velocity 0,
+   effort = the gravity feed-forward at q_m);
+2. **lift** `CONTACT_LIFT_M` = 0.030 m straight up (world +z) from the tool site at q_m, orientation kept (the site's
+   rotation at q_m), one `rungs.quintic` rest-to-rest segment of duration 1.875 · 0.030 / 0.010 = 5.625 s (peak 10 mm/s
+   = `SLOW_SPEED_M_S`, the real rise's speed), samples every 4 ms with the end, joints by §9.6's IK seeded at q_m,
+   velocities, accelerations and the rigid-body effort as §9.6; event `watch_lift` at the lift's start;
+3. then the last sample held.
+
+WHY a plain `JointTrajectory` (deployed gains, no column): the real back-out runs `mover.run` at the session's gains;
+for a compliant controller the plain input clears the columns (§9.2). WHY 30 mm and not on to the cleared height (50
+mm over the grasp, `CLEARED_ABOVE_GRASP_M`): 30 mm is the real minimum and takes the tip clear of a 20 mm item; the rest
+of the real rise is free flight. Under `watch_lift` the episode's duration is the nominal's + 0.5 s + `BACK_OUT_S` =
+0.2 + 5.625 + 0.3 = 6.125 s (a row that never trips just holds). `force_release_s` reads `stop_t` = the `watch_stop`
+time. **G3 (all three) and G4 (both) are judged on `watch_lift` rows; G2 and G2b on belt rows of every reaction.**
+
+#### 9.11.4 Real grasp poses (`TOUCH_POSES = ("R1", "R2", "R3")`, `REAL_POSES`)
+
+From real five-bar pick runs (read only), all `first_grasp.json` outcome "success", grasped, claw mount yaw 0, folders
+`/archive/datasets/bam_rig/rack_2026-11-10/fivebar_real/pick_loop_full_arm_repick_real_<run>`; grasp = the last row
+of the `grasp_stop.hold` move after the descent (the settled arm before the close), hover = the first sample of the
+`hover->grasp (slow)` move (the descent's start, planned 50 mm above). Bench order (j1, j2, c1, w1, w2, w3), rad:
+j1 = `timeline.npz` J1, j2 = Craig J2 − 90°, c1 = Craig C1 − 137.45861811322055° (bam_cad_descriptions
+`descriptions/bam_fb_v2.py:25`; the rule of bam_ws `fullarm_jtc.py:102-107`), w = the wrist boards through the homed
+map of 2026-12-01T20:09:05Z (sign·(board − zero) + joint_at_zero); measured within 5.5 mrad of each run's own plan.
+
+| pose | run (UTC) | cycle, item | grasp_q (rad) | real hover_q (rad) | tool site at grasp (m) |
+|---|---|---|---|---|---|
+| R1 | 175245 (2026-12-02 17:52Z), t 1074.3427 s | 2, clear_vial (far) | −0.030227, 0.475703, 1.202392, 0.620805, 1.688105, −1.268244 | −0.033870, 0.628046, 1.170274, 0.478816, 1.689351, −1.268628 | (−0.2904, −0.0827, −0.5605) |
+| R2 | 214256 (2026-12-01 21:42Z), t 104.5624 s | 1, clear_vial (near) | −0.274417, 0.677421, 2.227378, 1.518951, 1.523969, −2.869624 | −0.303850, 0.937814, 2.138024, 1.380413, 1.552251, −2.870583 | (−0.0823, 0.0554, −0.5718) |
+| R3 | 034959 (2026-12-02 03:49Z), t 294.5693 s | 4, blue_cap (mid) | −0.220057, 0.508683, 2.075131, 1.894488, 1.642948, 2.029239 | −0.244025, 0.798222, 1.973313, 1.718943, 1.663081, 2.034704 | (−0.1452, −0.0003, −0.5698) |
+
+`touch_pose("R<n>")`: `grasp_q` = the table's exactly; G = the tool site at it; R = the site's rotation at it;
+`hover_q` = §9.6's IK at G + 50 mm·ẑ with R seeded by `grasp_q` (so the descent stays the vertical line §9.6 defines;
+the real hover is recorded as `real_hover_q` and lies within 3 mm of it: measured 1.8, 1.4, 2.2 mm); `surface_z_m` =
+G.z − `tool_tip_below_site_m(grasp_q)` as §9.6 (the planned touch at the grasp: comparable with round 1; the run's own
+measured belt sat 7.6-9.7 mm under the bench tip at the grasp and is recorded per pose as `real_belt_z_m`: −0.67502,
+−0.68539, −0.68281 m, R1's raised 4.46 mm by its `--belt-residual-raise`). `REAL_POSES[name]` carries `run`, `folder`,
+`cycle`, `item`, `grasp_t_s`, `hover_t_s`, `grasp_q`, `real_hover_q`, `real_belt_z_m`. Checked by the ruler author on
+the round-1 build: every q within the model's joint ranges; the descent from 60 mm above to 10 mm below and the post
+transfer converge; z_joints R1 (j2, c1), R2 and R3 (j1, j2, c1, w1). R2 and R3 are from the overnight runs before
+Dec 2 local (the one Dec 2 daytime run that grasped is R1), on the same homing and calibration. The synthetic P1-P3
+stay defined (`touch_pose("P1")` as §9.6) for round 1's tests and are not enumerated.
+
+#### 9.11.5 The lookahead: columns through `LayoutController` (rung 1b)
+
+- `LayoutController` (amendment 3) accepts a `CompliantJointTrajectory` wherever it takes a `JointTrajectory` (build,
+  `replace_input`); it plays `nominal()` exactly as it plays a plain trajectory.
+- **Parity (exact):** for any `LayoutConfig`, a `CompliantJointTrajectory.plain(trajectory)` input gives a ServoCommand
+  equal field for field (NaN = NaN, None only = None) to the plain trajectory's, tick for tick, through `replace_input`
+  and the end hold, and the same `status` and `clock_s`.
+- **Columns** at each tick, sampled `gains_at(s_j, extrapolate="clamp")` per joint at that joint's own sample time s_j
+  = clock + lookahead_j (the time its position is sampled at; one call per distinct lookahead):
+  - `feedback_at == "board"`: stiffness, damping = the column's cell (NaN = that board's default), an absent column
+    as without columns (`None`);
+  - `feedback_at == "board_scheduled"`: a numeric cell replaces the schedule's gain for that joint; a NaN cell keeps
+    the schedule's;
+  - `host` and `split`: an input carrying a stiffness or damping column is refused with `ValueError` at build /
+    `replace_input` (nothing changes); a max_effort-only input is taken;
+  - max_effort: §9.2's rule against `config.max_effort_nm` (`min`; NaN on either side takes the other), any placement;
+  - after the end: the last sample's columns; the secant's extra sample never changes the columns.
+- **The touch ladder with lookahead.** `TouchEpisode` gains `lookahead: str = "calibrated"` (`"none"` reproduces round
+  1: `joint_trajectory_controller` / `compliant_trajectory_controller`); `key` is round 1's, with `|la=none` appended
+  when lookahead is `"none"`. `touch_controller_spec(episode) -> ControllerSpec`: for `"calibrated"`, for every
+  controller, `layout_spec("trajectory", "trajectory", "board_gains", "board", touch_lookahead_s(), "secant_mid_ff",
+  arm="bam_fivebar")` (the run sets `control_period_s` from the 50 Hz rung, as every bench run does).
+  `touch_lookahead_s()` = `population.scenario_calibration("bam_fivebar", TOUCH_BUS, 50.0)["lookahead_s"]`, `TOUCH_BUS`
+  = `BusTiming(command_delay_s=0.0055, reply_delay_s=0.0015, jitter_s=0.0, source="twin")` (the ladder's bus): the
+  friction-aware bus delay every "calibrated" population config reads (§5.5), measured by the ruler author as
+  `TOUCH_LOOKAHEAD_MS = (5.75, 12.5, 12.75, 5.25, 5.5, 5.5)`; the builder freezes those and a test asserts the
+  calibration still returns them. WHY this layout: it is the population's board-PD family with the calibrated lookahead
+  and the secant (P4s); P4s's plan-time model is replaced by the trajectory's own rigid-body effort column, which is
+  what the touch nominal carries and what the JTC plays, so `jtc_deployed` with and without the lookahead differ only
+  in the lookahead and the secant. The recommendation for `rigid_body` at 50 Hz is P7 (computed-torque gains re-sent
+  each tick); its gains would overwrite a stiffness column every tick, so the board-gains layout is the one the
+  columns mean something on (open question R2-2). **Every round-2 touch and sweep episode runs `"calibrated"`.**
+
+#### 9.11.6 The trajectory-speed sweep (gate 2 for this controller)
+
+The three-gates lane's tapes are not usable yet: `/archive/datasets/three_gates/pick_leg_tracking_1202/` holds
+per-leg statistics (`part1_real_legs.json`, no command arrays) and an unfinished twin sweep (its Part 3: memory-killed;
+25/50/75 % never ran, 100 % tripped wrist guards on 6 of 7 legs). Its baseline, cited: REAL TCP RMS median 4.46 mm,
+end 1.49 mm, 129 legs, the legs flying at 2-6 % of rated. So the sweep runs on the bench's own legs, and **the
+three-gates tapes replace them when they land** (same fractions, same gates).
+
+- **Legs** (`SWEEP_LEGS = ("path", "R1-R2", "R2-R3", "R3-R1")`, `sweep_leg(name) -> JointTrajectory`, the base,
+  unscaled): `path` = the trajectory `bam_fivebar/path@nominal` plays (`fivebar_targets()`, its input script at the
+  rung's start q); `Ra-Rb` = a rest-to-rest `rungs.quintic` per joint from `touch_pose(Ra).hover_q` to
+  `touch_pose(Rb).hover_q`, 1.0 s, samples every 4 ms with the end, velocities and accelerations analytic, the rigid-body
+  effort.
+- **Speed** (`SWEEP_FRACTIONS = (0.25, 0.50, 0.75, 1.00)` of rated): `RATED_SPEED_RAD_S` = bam_ws-armhold
+  `speed_envelope.py:58` `RATED_VELOCITY_RAD_S` (j1, j2, c1 33.5103 rad/s = 1920°/s; w1-w3 33.0914 = 1896°/s: the
+  three-gates lane's definition). A leg at fraction p is the base time-scaled by one factor for all joints (the path
+  kept), k = max_j (max |q̇_j| / (p · rated_j)): t × k, q̇ / k, q̈ / k², the effort refilled by the nominal rigid-body
+  model (`targets.TimeScaledScript`'s rule), so its binding joint peaks at exactly p × rated and every other joint
+  lower. `sweep_trajectory(leg, fraction)`. At 75-100 % a leg lasts a few 50 Hz ticks (the three-gates lane hit the
+  same); the gates below are relative, so they stay checkable; absolute error there is reported, not gated.
+- **Runs** (`SWEEP_RUNS = ("jtc_deployed", "plain", "soft_z_05", "soft_z_07", "cap_only")`): every run the §9.11.5
+  layout with the calibrated lookahead, free scene, `TOUCH_TIMING`, seed 0, duration the leg's + 0.5 s. `jtc_deployed`
+  = the plain leg; `plain` = `CompliantJointTrajectory.plain(leg)`; the other three = the leg with that controller's
+  columns over **a touch band at the leg's end**: t_B = the first sample time after which the reference tool site
+  stays within 25 mm (3-D) of the leg's final tool position, the ramp before it as §9.11.1, the z-joints by §9.6's
+  lever rule at the leg's final q (`z_joints_at(q)`), `cap_only` adding w1.
+- `SweepEpisode(leg, fraction, run)`, `key` = `f"{leg}|{100 * fraction:g}%|{run}"`; `sweep_episodes()` in the order
+  leg → fraction → run: 4 × 4 × 5 = **80**. `sweep_band_s(leg, fraction) -> float` (t_B), `z_joints_at(q)`,
+  `sweep_message(episode)` (the run's input), `run_sweep_episode(episode) -> EpisodeLog`, `command_mismatch_ticks(log,
+  jtc_log) -> int`, `sweep_gates(row, *, jtc_row=None) -> tuple[GateResult, ...]`.
+- **Sweep metrics**: `tool_p95_mm` (as the touch rows); `tool_p95_outside_band_mm` = the p95 of |ref_tool_pos −
+  tool_pos| (3-D, mm) over host ticks with trajectory time < t_B − 0.06 s (the band's ramp start; for `jtc_deployed` and
+  `plain` the t_B of the same leg); `command_mismatch_ticks` (`plain` rows) = the number of host ticks at which any
+  ServoCommand field (position, velocity, feed-forward, stiffness, damping, max_effort; NaN = NaN) differs from the
+  `jtc_deployed` row's at the same leg and fraction (the logs' `cmd_*`, same length or every tick counts as differing).
+- **Sweep gates**: S1 (`plain` rows) `command_mismatch_ticks` ≤ 0 (exact parity on every leg at every speed); S2
+  (banded rows) `tool_p95_outside_band_mm` ≤ 1.10 × the `jtc_deployed` row's at the same leg and fraction (no JTC value
+  → not passed).
+
+#### 9.11.7 Study size, the ledger and its sidecar
+
+**The enumeration** (`episodes()`: scene → pose → speed → stiffness → reaction → controller, round 1's order):
+
+| scene | controllers | poses | speeds (mm/s) | contact stiffness (N/mm) | reactions | episodes |
+|---|---|---|---|---|---|---|
+| free | all five | R1-R3 | 10, 20, 50, 100, 200, 340 | — | none | 5 × 3 × 6 = 90 |
+| belt | the first four | R1-R3 | the six | 2.7, 20 | none, watch_lift | 4 × 3 × 6 × 2 × 2 = 288 |
+| belt | `soft_z_03` | R1-R3 | the six | 2.7, 20 | none | 3 × 6 × 2 = 36 |
+| item_early | the first four | R1-R3 | the six | 2.7, 20 | none, watch_lift | 288 |
+| post | the first four | R1-R3 | 340 | 100 | none, watch_lift | 4 × 3 × 2 = 24 |
+
+726 touch episodes (`BELT_STIFFNESS_N_MM = (2.7, 20.0)`: today's touch-off readings; round 1's 100 N/mm assumption
+flipped 9 of 216 row verdicts against 20 N/mm, all at 100-340 mm/s, and no headline, so it stays only on the post) + 80 sweep episodes = **806** (≤ 900). Sequential by default;
+`--workers` at most 2 under `taskset -c 2-5,16,17` as §9.8.
+
+**The ledger** `results/touch/results.json`, schema `robot-controllers/touch-2`, **under 2 MB** (`separators=(",",
+":")`, every float in `metrics`, `gates` and `summary` at 6 significant digits): `generated` (§9.8's fields plus
+`run_id`, the UTC start stamp `YYYYMMDDTHHMMSSZ`), `definition` (everything in §9.11 as data: controllers and their
+columns' rules, `SOFT_FACTORS`, `CAP_ONLY_MARGIN_NM`, `real_poses` (`REAL_POSES` by name), z_joints and
+cap_only_joints per pose, `lookahead` = `{"ms": TOUCH_LOOKAHEAD_MS, "layout": <the spec name>}`, the watch (margins, baseline, debounce, judge fraction, the lift), the
+sweep's legs, fractions, rated speeds and time scales, the gates), `rows` (one per touch episode in `episodes()` order:
+fields, `key`, `touched`, `touch_t`, `metrics`, `gates`, `passed`, `events`; **no `trace`**; built by
+`touch_row(episode, log)` as round 1, which no longer adds the trace), `sweep_rows` (one per
+`sweep_episodes()`: fields, `key`, `metrics`, `gates`, `passed`), `summary` (`safe_touch_speed`, `headline`, `g1`,
+`g1b`, `g4`, `continuity` (soft_z_03 against round 1's soft_z: reach and stall counts), `sweep`), `outputs`
+(`report_html`, `hero_video`, `traces`: absolute paths; `traces_sha256`).
+
+**The sidecar** (outside git): `/archive/datasets/robot_controllers/touch/<run_id>/traces.json.gz`, gzip JSON
+`{"schema": "robot-controllers/touch-2-traces", "run_id", "traces": {<row key>: {...}}}`, every touch row's trace as
+§9.8 (1 kHz, 4 significant digits, `t`, `tool_force_n`, `tool_z_err_mm`, `gear_ratio.<joint>`), its window from 50 ms
+before the touch (or the planned touch) to 0.5 s after it, extended on a row with a `watch_stop` to the lift's end +
+0.3 s. The report builder (`docs/build_touch_report.py`) reads the ledger, opens `outputs.traces`, checks its sha256 and
+`run_id` against the ledger, and fails loudly (naming the path) when it is missing: the report is buildable from ledger
++ sidecar alone.
+
+**Round 1's 28 MB ledger commit `07e6a41` must be replaced before any push** (its traces would sit in history for
+good): the dispatcher's step, not the builder's (rewrite the branch so that commit carries the round-2 shape, or drop it
+and commit the round-2 ledger, before the branch first leaves this machine). The builder only writes the new ledger.
+
+#### 9.11.8 Gates, headline and report (round 2)
+
+Every `Gate.why` starts with its label and a colon (`"G1b: ..."`, `"S2: ..."`), as round 1's do; `headline` reports
+that label. Gates per row: free G1 (§9.7) and G1b; belt G2 and G2b (every reaction); item_early G3 (every reaction, the headline
+reads `watch_lift`); post G4 on `watch_lift` (none on `none`, reported). **The headline** `safe_touch_speeds(rows)`: for
+each of the first four controllers × belt stiffness (key `f"{controller}|{stiffness:g}|watch_lift"`, 8 keys), the highest
+listed speed s such that at s and every lower listed speed, for every pose, the free row passes G1b, the belt
+`watch_lift` row passes G2 and G2b, and the item_early `watch_lift` row passes G3; None when 10 mm/s fails (a missing
+row or metric fails). `headline(rows) -> {controller: {"speed_mm_s", "stiffness_n_mm", "limiting"}}`: speed = the min
+over the two stiffnesses (None if either is None), `stiffness_n_mm` = the one giving it (ties: 2.7); `limiting` (None
+when 340 passes) = at s_fail (the lowest listed speed failing, at that stiffness) the first failing gate in the order G1b,
+G2b, G2 (`first_hit_peak_n`, `gear_load_ratio_max`), G3 (`press_peak_n`, `gear_load_ratio_max`, `cap_hold_max_s`),
+poses R1 → R3: `{"speed_mm_s", "gate", "metric", "pose", "scene", "measured", "drive"}`, `drive` = argmax_j
+`gear_load_ratio.<j>` for a gear metric, argmax_j `cap_hold_s.<j>` for `cap_hold_max_s`, None otherwise.
+
+**Report** (`docs/build_touch_report.py` → the main checkout's `reports/touch-ladder-<date>.html`): the headline table
+first (per controller: the speed, the limiting gate and drive, in words); **the round-1 figure that showed the result
+most clearly, kept**: for the item_early scene, worst `gear_load_ratio_max` (and per drive on hover) against touch speed
+for all controllers on one axis, the rated line at 1.0 drawn, one panel per stiffness, `watch_lift`; the per-scene time
+series as §9.8 (now from the sidecar); **the hero run is one where every shown controller touches** (belt or item_early
+rows whose `touched` is true for every controller shown; the builder names the row it picked and why); G1/G1b and G4
+tables; the trajectory-speed sweep table (leg × fraction: binding joint, duration, JTC tool p95, S1 parity, S2 per
+banded controller); the continuity line (soft_z_03 vs round 1's soft_z).
+
+#### 9.11.9 Write set and acceptance (round 2)
+
+The builder writes `controllers/layout.py` (the columns), `bench/touch.py` (and a `bench/touch_sweep.py` if it wants, its names re-exported from `bench.touch`, where
+the tests import them),
+`bench/cli.py`, `metrics/touch.py`, `metrics/names.py`, `docs/build_touch_report.py`, `results/touch/`, the sidecar,
+its own tests. Every `tests/test_acceptance_compliant_*.py` is **read-only to the builder** (round 1's, as corrected
+in part A, and round 2's: `tests/test_acceptance_compliant_r2_controllers.py`, `_r2_reach.py`, `_r2_watch.py`,
+`_r2_layout.py`, `_r2_sweep.py`, `_r2_ledger.py`, written and committed before the round-2 build), and so is
+`tests/test_acceptance_compliant_common.py`; a test the builder cannot pass is reported FAIL with the reason, never
+edited. Round-1 tests that
+pin round-1 constants (the three controllers, the 720 enumeration, the round-1 headline and gate sets, the touch-1
+ledger) skip when `STUDY_ROUND >= 2` and name their replacement; the rest run on both rounds.
+
+#### 9.11.10 Open questions (round 2; none blocks the build)
+
+1. **G1b is relative to the JTC**, not the brief's absolute 2.0 mm (§9.11.2's WHY). If Zach wants an absolute reach
+   (the claw at the grasp height ± 2 mm), the deployed JTC fails it first: that is a gain or friction-model question
+   for the arm, not this controller.
+2. **The lookahead layout** is the board-gains one (P4s's family with the trajectory's effort), not the
+   recommendation's P7 (computed-torque gains re-sent each tick), because P7's schedule would overwrite a stiffness
+   column. Columns under `board_scheduled` are defined (a numeric cell wins) but not studied.
+3. **Rated speed** is the three-gates lane's (`speed_envelope.RATED_VELOCITY_RAD_S`, 1920 / 1896 °/s), not robotparts'
+   (the AD60's 3000 rpm input ÷ 10 = 1800 °/s; the GIM4305-10's 312 rpm = 1872 °/s). At 75-100 % the legs are a few ticks
+   long; "0.1 to 1" may have meant a fraction of today's envelope (rated25) instead: a one-constant change.
+4. **The surface stays at the grasp tip** (round 1's semantics) on the real poses; the real belt sat 7.6-9.7 mm lower.
+   Placing the belt at `real_belt_z_m` would make the planned touch a 0-2 mm press; it is recorded, not used.
+5. **The real watch's start-sample modes** (`--descent-guard` / envelope: judged from `judge_from_sample`, ramps
+   included) are not modelled; the default judged mask is. With the guard off that is what runs.
+6. **The hold after a trip** uses the deployed gains at the measured position; the real hold may keep the descent's
+   gains file. A press with the arm's own weight on an item is then released only by the lift (G4's 0.2 s may need the
+   lift sooner than the real 0.2 s hold allows: a finding, if so).

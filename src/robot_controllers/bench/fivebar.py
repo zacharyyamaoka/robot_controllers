@@ -35,6 +35,10 @@ bam 5bar Sim and real".
   `gravity` (qd = qdd = 0), `rigid_body` (+ inertia, Coriolis, viscous), `rigid_body_coulomb` (+
   Coulomb·tanh(qd / 0.01)).
 - **Mass matrix** (`fivebar_mass_matrix`): the closed chain's inertia on the drives, Sᵀ·M·S.
+- **Contact and the gears** (amendment 9, §9.3-9.4): a still belt, an item and a post (`FivebarContact`), the
+  arm's contact geoms from the description's collision primitives (`arm_contact_geoms`, the claw's tip one
+  sphere), every pair calibrated in N/m; the gear torque per drive every step; `FIVEBAR_GEAR_RATINGS` from
+  robotparts.
 - **The nominal model is the twin's own links and drives** (armature, viscous, Coulomb), as the UR5e's is:
   `ModelError` is then the whole of what the controller gets wrong. bam_pid_tunning's own nominal uses the
   description's 0.0058 kg·m² armature on J2 and C1 (truth 0.0052 / 0.0050), a smaller error of the same kind.
@@ -59,10 +63,12 @@ from typing import Any
 
 import numpy as np
 
+from robot_controllers.bench.arm import ContactCalibration
 from robot_controllers.bench.arms import ArmSpec, register
 from robot_controllers.bench.board import BoardConfig
 from robot_controllers.bench.plant import PREROLL_S, TIME_TOLERANCE_S, ServoPlant
 from robot_controllers.bench.types import HostTiming, Scene
+from robot_controllers.metrics.gear import GearRating
 from robot_controllers.models import ModelError
 
 ARM_NAME = "bam_fivebar"
@@ -194,6 +200,23 @@ def load_model(
     """
     import mujoco
 
+    spec = _model_spec(payload_kg=payload_kg, nominal=nominal, model_error=model_error, truth=truth)
+    model = spec.compile()
+    if nominal:
+        model.opt.disableflags |= int(mujoco.mjtDisableBit.mjDSBL_CONSTRAINT)
+    return model
+
+
+def _model_spec(
+    *,
+    payload_kg: float = 0.0,
+    nominal: bool = False,
+    model_error: ModelError | None = None,
+    truth: FivebarTruth = FIVEBAR_TRUTH,
+) -> Any:
+    """The MjSpec `load_model` compiles (amendment 9: the contact plant adds its geoms and pairs to it)."""
+    import mujoco
+
     if model_error is not None and not nominal:
         raise ValueError("ModelError changes what the controller is told, never the plant")
     spec = mujoco.MjSpec.from_file(str(MODEL_PATH))
@@ -240,10 +263,7 @@ def load_model(
             if factor != 1.0:
                 body.mass = body.mass * factor
                 body.inertia = [value * factor for value in body.inertia]
-    model = spec.compile()
-    if nominal:
-        model.opt.disableflags |= int(mujoco.mjtDisableBit.mjDSBL_CONSTRAINT)
-    return model
+    return spec
 
 
 @functools.lru_cache(maxsize=8)
@@ -661,16 +681,383 @@ def fivebar_board_config() -> BoardConfig:
     return _board(DEPLOYED_KP_SCALE, DEPLOYED_KD_SCALE, DEPLOYED_CAP_NM)
 
 
+# ── the gearboxes (amendment 9, §9.4) ──────────────────────────────────────────────────────────────────────
+
+ROBOTPARTS = "/home/bam/robotparts/parts"
+_AD60 = GearRating(
+    rated_nm=18.0,
+    momentary_nm=80.0,
+    part="stepperonline-ad60-g10-d14",
+    source=f"{ROBOTPARTS}/stepperonline-ad60-g10-d14/part.py:40 (peak_torque: max permissible, 18 N·m; the "
+    "datasheet states no rated torque) and :45 (momentary_permissible_torque, 80 N·m)",
+)
+# WHY GDZ34's column (CONTRACT 9.10 question 2): robotparts records it; which driver the arm runs is not recorded.
+# WHY rated, not a repeated peak: the page publishes none, so the load ratio divides by the rated torque.
+_GIM4305 = GearRating(
+    rated_nm=1.05,
+    momentary_nm=3.82,
+    part="aifitlab-8541438771336",
+    source=f"{ROBOTPARTS}/aifitlab-8541438771336/part.py:59 (rated_torque_nm, GDZ34 column, 1.05 N·m) and :61 "
+    "(peak_torque_nm: stall, GDZ34 column, 3.82 N·m)",
+)
+FIVEBAR_GEAR_RATINGS: dict[str, GearRating] = {
+    "j1": _AD60, "j2": _AD60, "c1": _AD60, "w1": _GIM4305, "w2": _GIM4305, "w3": _GIM4305,
+}
+
+
+# ── contact with a scene (amendment 9, §9.3) ───────────────────────────────────────────────────────────────
+
+
+def _xy(values: Any, what: str) -> tuple[float, float]:
+    pair = tuple(float(v) for v in values)
+    if len(pair) != 2 or not all(math.isfinite(v) for v in pair):
+        raise ValueError(f"{what} must be two finite numbers (m), got {values!r}")
+    return pair
+
+
+@dataclass(frozen=True)
+class ContactItem:
+    """A rigid box standing on the belt, fixed to the world: centre (x, y), size (x, y) and height (m)."""
+
+    center_xy_m: tuple[float, float]
+    size_xy_m: tuple[float, float]
+    height_m: float
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "center_xy_m", _xy(self.center_xy_m, "center_xy_m"))
+        object.__setattr__(self, "size_xy_m", _xy(self.size_xy_m, "size_xy_m"))
+        if not (min(self.size_xy_m) > 0.0 and float(self.height_m) > 0.0):
+            raise ValueError("an item has a positive size and height")
+        object.__setattr__(self, "height_m", float(self.height_m))
+
+
+@dataclass(frozen=True)
+class ContactPost:
+    """A vertical cylinder fixed to the world from the belt's top up to `top_z_m` (world, m)."""
+
+    center_xy_m: tuple[float, float]
+    radius_m: float
+    top_z_m: float
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "center_xy_m", _xy(self.center_xy_m, "center_xy_m"))
+        if not float(self.radius_m) > 0.0:
+            raise ValueError("a post has a positive radius")
+        object.__setattr__(self, "radius_m", float(self.radius_m))
+        object.__setattr__(self, "top_z_m", float(self.top_z_m))
+
+
+@dataclass(frozen=True)
+class FivebarContact:
+    """What the five-bar can touch (`Scene.extras["contact"]`): a still, horizontal belt whose top face is at
+    world `belt_top_z_m`, and optionally an item on it and a post standing on it."""
+
+    belt_top_z_m: float
+    item: ContactItem | None = None
+    post: ContactPost | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "belt_top_z_m", float(self.belt_top_z_m))
+        if self.post is not None and not self.post.top_z_m > self.belt_top_z_m:
+            raise ValueError("the post's top must be above the belt's top")
+
+
+# The arm's contact geoms (amendment 9.3): primitives of the bam_fb_v2 description's collision geometry, in their
+# body's frame, copied from the cad2robot bundle the bare model was reduced from (bam_fb_v2_bare.json:
+# bundle 09374d7, its mjcf/scene.xml; line numbers below). The bare model keeps every body frame of that file
+# (hard_stop pos -0.299658 0.0451 0 = scene.xml:2157), so a body-local primitive sits where it sat there. Only
+# the large primitives of the wrist links and the claw are taken: the hundreds of sub-centimetre ones are the
+# boards' parts inside the housings.
+DESCRIPTION_SCENE = (
+    "~/.cache/cad2robot-build/bundles/09374d7/fixtures/cad2robot/bam_fb_v2/mjcf/scene.xml"
+)
+
+
+@dataclass(frozen=True)
+class _ArmGeom:
+    name: str
+    body: str
+    kind: str  # "box" | "cylinder" | "sphere"
+    size: tuple[float, ...]  # MuJoCo half-sizes (box), (radius, half-length) (cylinder), (radius,) (sphere)
+    pos: tuple[float, float, float]
+    quat: tuple[float, float, float, float]
+    source: str  # where it comes from
+
+
+_WRIST_GEOMS: tuple[_ArmGeom, ...] = (
+    # w1's housing (body hard_stop): motor plate, motor, bracket, side plate
+    _ArmGeom("w1_plate", "hard_stop", "box", (0.031, 0.026499, 0.0062), (0.0191999, 0.0555, 5.1404e-05),
+             (0.5, 0.5, -0.5, -0.5), f"{DESCRIPTION_SCENE}:2613 prim_hard_stop_114"),
+    _ArmGeom("w1_motor", "hard_stop", "cylinder", (0.0265, 0.014), (-9.8e-08, 0.06, 5.1404e-05),
+             (1.45e-10, -0.707107, -1.45e-10, -0.707107), f"{DESCRIPTION_SCENE}:2614 prim_hard_stop_115"),
+    _ArmGeom("w1_bracket", "hard_stop", "box", (0.01975, 0.0265, 0.0225), (0.0067499, 0.0255, 5.1404e-05),
+             (0.707107, -0.707107, 0.0, 0.0), f"{DESCRIPTION_SCENE}:2618 prim_hard_stop_119"),
+    _ArmGeom("w1_side", "hard_stop", "box", (0.0015, 0.0265, 0.04175), (-0.0145001, 0.04475, 5.1404e-05),
+             (0.707107, -0.707107, 0.0, 0.0), f"{DESCRIPTION_SCENE}:2619 prim_hard_stop_120"),
+    # w2's housing (body hard_stop_2), the same parts
+    _ArmGeom("w2_plate", "hard_stop_2", "box", (0.031, 0.026499, 0.0062), (-0.0555, -0.0191999, 5.1404e-05),
+             (0.707107, -0.707107, 0.0, 0.0), f"{DESCRIPTION_SCENE}:3084 prim_hard_stop_2_114"),
+    _ArmGeom("w2_motor", "hard_stop_2", "cylinder", (0.0265, 0.014), (-0.06, 9.8e-08, 5.1404e-05),
+             (0.5, 0.5, 0.5, -0.5), f"{DESCRIPTION_SCENE}:3085 prim_hard_stop_2_115"),
+    _ArmGeom("w2_bracket", "hard_stop_2", "box", (0.01975, 0.0265, 0.0225), (-0.0255, -0.0067499, 5.1404e-05),
+             (0.5, 0.5, -0.5, -0.5), f"{DESCRIPTION_SCENE}:3089 prim_hard_stop_2_119"),
+    _ArmGeom("w2_side", "hard_stop_2", "box", (0.0015, 0.0265, 0.04175), (-0.04475, 0.0145001, 5.1404e-05),
+             (0.5, 0.5, -0.5, -0.5), f"{DESCRIPTION_SCENE}:3090 prim_hard_stop_2_120"),
+    # w3's housing (body hard_stop_3)
+    _ArmGeom("w3_bracket", "hard_stop_3", "box", (0.02125, 0.0265, 0.0216875), (-0.00616368, 0.0246875, 0.0),
+             (0.707107, -0.707107, 0.0, 0.0), f"{DESCRIPTION_SCENE}:3448 prim_hard_stop_3_4"),
+    _ArmGeom("w3_plate", "hard_stop_3", "box", (0.0264985, 0.0265, 0.00475), (-0.0216637, 0.0555, 0.0),
+             (0.707107, 0.0, -0.707107, 0.0), f"{DESCRIPTION_SCENE}:3562 prim_hard_stop_3_118"),
+    _ArmGeom("w3_motor", "hard_stop_3", "cylinder", (0.0265, 0.014), (-0.000913676, 0.0555, 0.0),
+             (1.45e-10, -0.707107, -1.45e-10, -0.707107), f"{DESCRIPTION_SCENE}:3563 prim_hard_stop_3_119"),
+)
+# The claw, welded shut: its two fingers (the fixed one on hard_stop_3, the moving one on moving_finger, whose
+# hinge is removed), the fixed finger's web and the moving finger's palm.
+_CLAW_GEOMS: tuple[_ArmGeom, ...] = (
+    _ArmGeom("claw_fixed_finger", "hard_stop_3", "box", (0.0485716, 0.0101174, 0.0116412),
+             (-0.00392836, 0.115875, -0.0161723), (0.0756133, -0.703122, 0.702116, 0.0832749),
+             f"{DESCRIPTION_SCENE}:3445 prim_hard_stop_3_1"),
+    _ArmGeom("claw_web", "hard_stop_3", "box", (0.0045, 0.0159512, 0.0223415), (0.0105863, 0.0862181, -0.0124514),
+             (0.707107, 0.707107, 0.0, 0.0), f"{DESCRIPTION_SCENE}:3446 prim_hard_stop_3_2"),
+    _ArmGeom("claw_moving_finger", "moving_finger", "box", (0.0485716, 0.0101174, 0.0116412),
+             (-0.0169853, 0.0603749, 0.0161723), (0.702116, -0.0832749, -0.0756133, -0.703122),
+             f"{DESCRIPTION_SCENE}:3582 prim_moving_finger_0"),
+    _ArmGeom("claw_palm", "moving_finger", "box", (0.0384726, 0.0185329, 0.00742922),
+             (0.000960985, 0.0178153, 0.00848928), (0.377756, 0.623259, -0.373652, -0.573788),
+             f"{DESCRIPTION_SCENE}:3583 prim_moving_finger_1"),
+)
+_FINGERS = ("claw_fixed_finger", "claw_moving_finger")
+# moving_finger in hard_stop_3's frame (bam_fb_v2_bare.xml:38, no rotation); the tool site is moving_finger's origin
+MOVING_FINGER_IN_WRIST = (0.0130863, 0.0555, 0.0)
+# WHY 10 mm: the closed fingers are 20.2 mm thick (2 x the 0.0101174 m half-size above), so a 10 mm sphere is the
+# tip's own width, not a pin; one sphere lets a flat surface meet the claw at one point (amendment 9.3).
+CLAW_TIP_RADIUS_M = 0.010
+CLAW_DOWN_AXIS = np.array([0.0, 1.0, 0.0])  # the tool site's +y is world -z when the claw points down (station home)
+
+
+def _rotation(quat: Any) -> np.ndarray:
+    """MuJoCo quaternion (w, x, y, z) -> rotation matrix."""
+    w, x, y, z = np.asarray(quat, dtype=float) / np.linalg.norm(quat)
+    return np.array([
+        [1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
+        [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
+        [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)],
+    ])
+
+
+def _in_site_frame(geom: _ArmGeom) -> tuple[np.ndarray, np.ndarray]:
+    """(centre, rotation) of a claw geom in the tool site's frame (moving_finger's: both fingers are rigid with it)."""
+    pos = np.asarray(geom.pos, dtype=float)
+    if geom.body == "hard_stop_3":
+        pos = pos - np.asarray(MOVING_FINGER_IN_WRIST)
+    elif geom.body != "moving_finger":
+        raise ValueError(f"{geom.name} is not on the claw")
+    return pos, _rotation(geom.quat)
+
+
+def _box_corners(center: np.ndarray, rotation: np.ndarray, half: Any) -> np.ndarray:
+    signs = np.array([[a, b, c] for a in (-1, 1) for b in (-1, 1) for c in (-1, 1)], dtype=float)
+    return center + (signs * np.asarray(half, dtype=float)) @ rotation.T
+
+
+@functools.lru_cache(maxsize=1)
+def _claw_tip() -> tuple[np.ndarray, tuple[_ArmGeom, ...]]:
+    """(tip sphere centre in the site frame, the claw geoms with the fingers trimmed). The tip's lowest point is
+    the fingers' lowest point when the claw points down (the most +y corners in the site frame), centred between
+    them; each finger box is shortened from its free end by r / cos(tilt) so its lowest edge rises to the tip's
+    centre. WHY trimmed: with the full fingers a flat surface would meet the tip and the fingers' edges at the same
+    height, three contacts sharing the load instead of the one point the contract asks for."""
+    corners = []
+    for geom in _CLAW_GEOMS:
+        if geom.name in _FINGERS:
+            center, rotation = _in_site_frame(geom)
+            box = _box_corners(center, rotation, geom.size)
+            depth = box @ CLAW_DOWN_AXIS
+            corners.append(box[depth >= depth.max() - 1e-9])
+    lowest = np.vstack(corners)
+    bottom = float((lowest @ CLAW_DOWN_AXIS).max())
+    tip = lowest.mean(axis=0)
+    tip = tip - (tip @ CLAW_DOWN_AXIS) * CLAW_DOWN_AXIS + (bottom - CLAW_TIP_RADIUS_M) * CLAW_DOWN_AXIS
+    trimmed = []
+    for geom in _CLAW_GEOMS:
+        if geom.name not in _FINGERS:
+            trimmed.append(geom)
+            continue
+        _, rotation_site = _in_site_frame(geom)
+        long_axis_site = rotation_site[:, 0]  # the finger's length is its box x
+        down = float(long_axis_site @ CLAW_DOWN_AXIS)
+        cut = CLAW_TIP_RADIUS_M / abs(down)
+        toward_root = -math.copysign(1.0, down) * _rotation(geom.quat)[:, 0]  # in the geom's own body frame
+        pos = np.asarray(geom.pos, dtype=float) + 0.5 * cut * toward_root
+        size = (geom.size[0] - 0.5 * cut, *geom.size[1:])
+        trimmed.append(
+            _ArmGeom(geom.name, geom.body, geom.kind, tuple(float(v) for v in size), tuple(float(v) for v in pos),
+                     geom.quat, f"{geom.source}, shortened {1000 * cut:.1f} mm at its free end for the tip")
+        )
+    return tip, tuple(trimmed)
+
+
+def arm_contact_geoms() -> tuple[_ArmGeom, ...]:
+    """Every contact geom the contact plant adds to the arm: the claw tip sphere, the claw, the wrist links."""
+    tip, claw = _claw_tip()
+    sphere = _ArmGeom(
+        "claw_tip", "moving_finger", "sphere", (CLAW_TIP_RADIUS_M,), tuple(float(v) for v in tip),
+        (1.0, 0.0, 0.0, 0.0), "the claw's lowest point when it points down (both fingers' free ends), r 10 mm",
+    )
+    return (sphere, *claw, *_WRIST_GEOMS)
+
+
+def tool_tip_below_site_m(q: Any) -> float:
+    """How far the claw tip sphere's lowest point is below the tool site at drive angles `q` (m)."""
+    chain = _kinematics()
+    site = chain.model.site(TOOL_SITE).id
+    chain.close(np.asarray(q, dtype=float))
+    tip, _ = _claw_tip()
+    centre = chain.data.site_xpos[site] + chain.data.site_xmat[site].reshape(3, 3) @ tip
+    return float(chain.data.site_xpos[site][2] - (centre[2] - CLAW_TIP_RADIUS_M))
+
+
+CONTACT_IMPEDANCE = 0.02  # solimp d, constant: arm.py ArmConfig.contact_impedance's reason (a 2 % apparent mass)
+BELT_HALF_SIZE_M = (1.0, 1.0, 0.05)  # a still belt, wide enough for every pose, its top face at belt_top_z_m
+_GEOM_TYPES = {"box": "mjGEOM_BOX", "cylinder": "mjGEOM_CYLINDER", "sphere": "mjGEOM_SPHERE"}
+
+
+def _scene_geoms(contact: FivebarContact) -> list[tuple[str, str, tuple[float, ...], tuple[float, float, float]]]:
+    """(name, kind, half-sizes, world centre) of the belt, the item and the post."""
+    top = contact.belt_top_z_m
+    out = [("belt", "box", BELT_HALF_SIZE_M, (0.0, 0.0, top - BELT_HALF_SIZE_M[2]))]
+    if contact.item is not None:
+        item = contact.item
+        half = (item.size_xy_m[0] / 2.0, item.size_xy_m[1] / 2.0, item.height_m / 2.0)
+        out.append(("item", "box", half, (*item.center_xy_m, top + item.height_m / 2.0)))
+    if contact.post is not None:
+        post = contact.post
+        half_height = (post.top_z_m - top) / 2.0
+        out.append(("post", "cylinder", (post.radius_m, half_height), (*post.center_xy_m, top + half_height)))
+    return out
+
+
+def _lowest_z(model: Any, data: Any, geom: int) -> float:
+    """The lowest world z of a box, cylinder or sphere geom at the posed data."""
+    import mujoco
+
+    centre = data.geom_xpos[geom]
+    rotation = data.geom_xmat[geom].reshape(3, 3)
+    size = model.geom_size[geom]
+    kind = int(model.geom_type[geom])
+    if kind == mujoco.mjtGeom.mjGEOM_BOX:
+        return float((_box_corners(centre, rotation, size)[:, 2]).min())
+    if kind == mujoco.mjtGeom.mjGEOM_CYLINDER:
+        axis_z = abs(float(rotation[2, 2]))
+        return float(centre[2] - axis_z * size[1] - size[0] * math.sqrt(max(0.0, 1.0 - axis_z**2)))
+    return float(centre[2] - size[0])
+
+
+@functools.lru_cache(maxsize=32)
+def _contact_model(
+    payload_kg: float, truth: FivebarTruth, contact: FivebarContact, stiffness_n_m: float, damping_n_s_m: float
+) -> tuple[Any, dict[str, ContactCalibration], tuple[int, ...], tuple[int, ...]]:
+    """The plant model with the arm's contact geoms, the scene's geoms and one frictionless pair per arm geom x scene
+    geom, each calibrated so a contact gives F = K·depth + B·depth rate (as `arm.ContactCalibration`). Returns
+    (model, calibration per pair, arm geom ids, scene geom ids)."""
+    import copy
+
+    import mujoco
+
+    spec = _model_spec(payload_kg=payload_kg, truth=truth)
+    arm = arm_contact_geoms()
+    for geom in arm:
+        added = spec.body(geom.body).add_geom()
+        added.name = geom.name
+        added.type = getattr(mujoco.mjtGeom, _GEOM_TYPES[geom.kind])
+        added.size = [*geom.size, *([0.0] * (3 - len(geom.size)))]
+        added.pos = list(geom.pos)
+        added.quat = list(geom.quat)
+        added.contype = 0  # WHY 0/0: only the explicit pairs below collide; the arm never collides with itself
+        added.conaffinity = 0
+        added.density = 0.0  # every body has an explicit inertial: a geom adds no mass
+        added.rgba = [0.85, 0.45, 0.15, 1.0] if geom.name == "claw_tip" else [0.6, 0.6, 0.65, 1.0]
+    scene = _scene_geoms(contact)
+    for name, kind, half, centre in scene:
+        added = spec.worldbody.add_geom()
+        added.name = name
+        added.type = getattr(mujoco.mjtGeom, _GEOM_TYPES[kind])
+        added.size = [*half, *([0.0] * (3 - len(half)))]
+        added.pos = list(centre)
+        added.contype = 0
+        added.conaffinity = 0
+        added.rgba = {"belt": [0.2, 0.2, 0.22, 1.0], "item": [0.2, 0.55, 0.3, 1.0], "post": [0.7, 0.2, 0.2, 1.0]}[name]
+    d = CONTACT_IMPEDANCE
+    for geom in arm:
+        for name, _, _, _ in scene:
+            pair = spec.add_pair()
+            pair.name = f"{geom.name}|{name}"
+            pair.geomname1 = geom.name
+            pair.geomname2 = name
+            pair.condim = 1  # frictionless: the normal spring-damper only, as amendment 1.5's belt
+            pair.solref = [-1.0, -1.0]
+            pair.solimp = [d, d, 0.001, 0.5, 2.0]
+    model = spec.compile()
+    arm_ids = tuple(int(model.geom(geom.name).id) for geom in arm)
+    scene_ids = tuple(int(model.geom(name).id) for name, _, _, _ in scene)
+    # the probe: per pair, its scene geom put 1 mm into its arm geom (from below, along the pair's nearest points),
+    # to read MuJoCo's inverse-mass estimate of the normal row (efc_diagA; from the bodies' invweight0, so the same
+    # in every configuration)
+    probe = copy.deepcopy(model)
+    data = mujoco.MjData(probe)
+    data.qpos[:] = _Chain(probe).close(STATION_HOME_Q)
+    calibration: dict[str, ContactCalibration] = {}
+    for pair_id in range(model.npair):
+        first, second = int(model.pair_geom1[pair_id]), int(model.pair_geom2[pair_id])
+        # WHY not assume the order: the compiler may store a pair's geoms the other way round
+        arm_geom, scene_geom = (first, second) if first in arm_ids else (second, first)
+        probe.geom_pos[:] = model.geom_pos
+        for other in scene_ids:
+            probe.geom_pos[other] = (0.0, 0.0, -100.0)  # far away: one contact per probe
+        mujoco.mj_kinematics(probe, data)
+        # the scene geom (a box, or the upright post) right under the arm geom, its top at the geom's lowest point
+        is_box = model.geom_type[scene_geom] == mujoco.mjtGeom.mjGEOM_BOX
+        top_above_centre = float(probe.geom_size[scene_geom][2 if is_box else 1])
+        below = _lowest_z(probe, data, arm_geom)
+        centre = data.geom_xpos[arm_geom]
+        probe.geom_pos[scene_geom] = (centre[0], centre[1], below - top_above_centre)
+        diag = None
+        for _ in range(20):  # 1 mm deeper per try, until the pair makes its contact
+            probe.geom_pos[scene_geom] = probe.geom_pos[scene_geom] + np.array([0.0, 0.0, 0.001])
+            mujoco.mj_forward(probe, data)
+            for index in range(data.ncon):
+                found = data.contact[index]
+                if {int(found.geom[0]), int(found.geom[1])} == {arm_geom, scene_geom}:
+                    diag = float(data.efc_diagA[found.efc_address])
+                    break
+            if diag is not None:
+                break
+        if diag is None:
+            raise RuntimeError(f"contact calibration: the probe made no contact for pair {model.pair(pair_id).name}")
+        solref = (-stiffness_n_m * (1.0 - d) * diag, -damping_n_s_m * (1.0 - d) * diag)
+        model.pair_solref[pair_id] = solref
+        calibration[model.pair(pair_id).name] = ContactCalibration(stiffness_n_m, damping_n_s_m, d, diag, solref)
+    return model, calibration, arm_ids, scene_ids
+
+
 # ── the plant ──────────────────────────────────────────────────────────────────────────────────────────────
 
 
 class FivebarPlant(ServoPlant):
     """The `bam_fivebar` plant: the closed-chain bam_fb_v2 in MuJoCo behind one moteus board model per drive
-    (the interface of `PlanarArmPlant`; no belt, no pushes). It commands and logs the six drives only;
-    `meta()` carries the loop's largest gap over the episode."""
+    (the interface of `PlanarArmPlant`; no pushes). It commands and logs the six drives only; `meta()` carries
+    the loop's largest gap over the episode.
+
+    Amendment 9 (§9.3): `Scene(belt=True, belt_speed_m_s=0, contact_stiffness_n_m=K, contact_damping_n_s_m=B,
+    extras={"contact": FivebarContact(...)})` adds a still belt (and an item or a post) and the arm's contact geoms
+    (`arm_contact_geoms`), each pair calibrated to F = K·depth + B·depth rate; every step then records the scene's
+    force on the arm (`contact_force`, world), `in_contact`, a `touch` event and `contact_depth_m`. Every step, with
+    or without a scene, records `gear_torque` = tau − armature · q̈ (the drive's true acceleration over the step).
+    `Scene()` runs the free model exactly as before."""
 
     name = ARM_NAME
     joint_names: tuple[str, ...] = FIVEBAR_JOINTS
+    records_gear_and_depth = True
 
     def __init__(
         self, *, board_config: BoardConfig | None = None, truth: FivebarTruth = FIVEBAR_TRUTH
@@ -700,15 +1087,39 @@ class FivebarPlant(ServoPlant):
         pre-roll."""
         import mujoco
 
-        if scene.belt or scene.pushes:
-            raise ValueError("the five-bar plant has no belt and takes no pushes")
+        refusal = (
+            "the five-bar plant takes no pushes, and has no belt unless Scene.extras['contact'] = "
+            "FivebarContact(belt_top_z_m, ...) says where it is"
+        )
+        if scene.pushes:
+            raise ValueError(refusal)
+        contact = scene.extras.get("contact") if scene.belt else None
+        if scene.belt:
+            if not isinstance(contact, FivebarContact):
+                raise ValueError(refusal)
+            if float(scene.belt_speed_m_s) != 0.0:
+                raise ValueError("the five-bar's belt does not move (belt_speed_m_s must be 0)")
         self._mujoco = mujoco
         self.scene = scene
         self.seed = int(seed)
         self.timing = timing or HostTiming()
         self._reset_bus(seed, self.timing)
         self.contact_calibration = None
-        model = _plant_model(float(scene.payload_kg), self.truth)
+        self._arm_geoms: frozenset[int] = frozenset()
+        if contact is None:
+            # WHY the old model untouched: free flight must stay what it was (amendment 9.3's digest)
+            model = _plant_model(float(scene.payload_kg), self.truth)
+        else:
+            model, self.contact_calibration, arm_ids, _ = _contact_model(
+                float(scene.payload_kg),
+                self.truth,
+                contact,
+                float(scene.contact_stiffness_n_m),
+                float(scene.contact_damping_n_s_m),
+            )
+            self._arm_geoms = frozenset(arm_ids)
+        self._touched = False
+        self._armature = [float(v) for v in self.truth.armature_kg_m2]
         start_q = np.asarray(scene.start_q if scene.start_q is not None else self.home_q, dtype=float)
         if start_q.shape != (len(self.joint_names),):
             raise ValueError(f"start_q must be {len(self.joint_names)} drive angles, got {start_q}")
@@ -752,6 +1163,8 @@ class FivebarPlant(ServoPlant):
         )
         act_list = act.tolist()
         stops = bool(self._stops)
+        arm_geoms = self._arm_geoms
+        armature = self._armature
         first_k = self._first_k
         k = self._k
         gap = self._loop_gap_max
@@ -770,6 +1183,13 @@ class FivebarPlant(ServoPlant):
             # the equality rows come first in efc: the connect's 3 position errors at the step's state
             if data.ne:
                 gap = max(gap, float(np.linalg.norm(efc_pos[: data.ne])))
+            if k >= 0:
+                # amendment 9.3: the gear's share, tau - armature * (qd after the step - qd before) / dt
+                gear = self._gear_torque[k]
+                for j, index in enumerate(act_list):
+                    gear[j] = tau[j] - armature[j] * (qvel[index] - qd_true[j]) / dt
+                if arm_geoms:
+                    self._record_contact(k, t)
             row = k - first_k
             self._sample_q[row] = boards.measured_position
             self._sample_qd[row] = boards.measured_velocity
@@ -793,6 +1213,36 @@ class FivebarPlant(ServoPlant):
         self._now = max(self._now, float(until))
         self._check_divergence()
 
+    def _record_contact(self, k: int, t: float) -> None:
+        """The scene's force on the arm at step k (after its mj_step: the contacts of the state at t), the
+        penetration of the contact carrying the most, and the first touch. Frictionless pairs: the normal only."""
+        data = self._data
+        arm_geoms = self._arm_geoms
+        fx = fy = fz = 0.0
+        largest = 0.0
+        depth = 0.0
+        for index in range(data.ncon):
+            contact = data.contact[index]
+            force = float(data.efc_force[contact.efc_address])
+            if force <= 0.0:
+                continue
+            frame = contact.frame
+            # the normal points from geom[0] to geom[1]; the force on geom[0] is -force * normal
+            sign = -1.0 if int(contact.geom[0]) in arm_geoms else 1.0
+            fx += sign * force * float(frame[0])
+            fy += sign * force * float(frame[1])
+            fz += sign * force * float(frame[2])
+            if force > largest:
+                largest = force
+                depth = max(-float(contact.dist), 0.0)
+        self._contact_force[k] = (fx, fy, fz)
+        self._contact_depth[k] = depth
+        touching = largest > 0.0
+        self._in_contact[k] = touching
+        if touching and not self._touched:
+            self._touched = True
+            self.events.append({"t": t, "kind": "touch"})
+
     def meta(self) -> dict[str, Any]:
         """What this plant was, for EpisodeLog.meta."""
         return {
@@ -806,6 +1256,10 @@ class FivebarPlant(ServoPlant):
             "tool_site": TOOL_SITE,
             "payload_kg": float(self.scene.payload_kg),
             "loop_gap_max_m": float(self._loop_gap_max),
+            "gear_ratings": {joint: asdict(rating) for joint, rating in FIVEBAR_GEAR_RATINGS.items()},
+            "contact_calibration": None
+            if self.contact_calibration is None
+            else {name: asdict(value) for name, value in self.contact_calibration.items()},
         }
 
 

@@ -20,6 +20,11 @@
 `targets_rad`, `schedule_end_s`, `start_q`, the timing, the board and plant configuration, the wall time, and
 `compute_cpu_s` (each tick's thread CPU time) with `load_average_1m`: a slow controller vs a busy host.
 
+Amendment 9 (§9.6, §9.9): a script message may be a `CompliantJointTrajectory`; its reference is its `nominal()`.
+`reaction(wake, state, plant, controller, events)`, when given, is called on every wake after the read and before
+the tick: it may append events and return a message, which replaces the input at once (`replace_input`) and
+becomes the reference from that wake on (the touch ladder's contact watch).
+
 The torque split (amendment 3): after each tick, outside its timing, a controller with `last_split()` reports
 how much of its command's feed-forward field was feed-forward and how much host feedback (`split_ff`,
 `split_fb_host`, one row per host tick); the plant logs per physics step what the board added and its own PD
@@ -34,7 +39,7 @@ import math
 import os
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict
+from dataclasses import asdict, is_dataclass
 from typing import Any
 
 import numpy as np
@@ -56,6 +61,7 @@ def run_episode(
     *,
     seed: int = 0,
     plant_factory: Callable[[], Any] | None = None,
+    reaction: Reaction | None = None,
 ) -> EpisodeLog:
     """Run `spec`'s controller on `rung` and return everything that happened (see the module docstring).
 
@@ -86,6 +92,7 @@ def run_episode(
         raise ValueError(f"rung {rung.id}: the input script must start with a message at t = 0")
     controller = spec.build(script[0][1], **_rate_overrides(spec, period))
     references = [_Reference.of(message, joint_names) for _, message in script]
+    starts = [t for t, _ in script]  # when each reference's t = 0 is (a reaction's input starts at its wake)
 
     events: list[dict[str, Any]] = []
     for stall_start, stall_length in timing.stalls:
@@ -140,6 +147,13 @@ def run_episode(
             next_script += 1
 
         state = plant.read()
+        if reaction is not None:
+            message = reaction(wake, state, plant, controller, events)
+            if message is not None:
+                controller.replace_input(message)
+                references.append(_Reference.of(message, joint_names))
+                starts.append(wake)
+                active = len(references) - 1
         dt = 0.0 if previous_wake is None else wake - previous_wake
         tick_cpu_start = time.thread_time_ns()
         tick_start = time.perf_counter_ns()
@@ -182,7 +196,7 @@ def run_episode(
             seen_step_events = len(step_events)
 
         reference = references[active]
-        ref_position, ref_velocity = reference.at(sent - script[active][0])
+        ref_position, ref_velocity = reference.at(sent - starts[active])
         rows.add(
             wake,
             sent,
@@ -260,7 +274,22 @@ def run_episode(
         split_ff=rows.array("split_ff") if has_split else None,
         split_fb_host=rows.array("split_fb_host") if has_split else None,
         tau_stop=samples.get("tau_stop"),
+        contact_depth_m=samples.get("contact_depth_m"),
+        gear_torque=samples.get("gear_torque"),
     )
+
+
+Reaction = Callable[[float, Any, Any, Any, list], Any]
+"""(wake, state read, plant, controller, events) -> a message that replaces the input now, or None."""
+
+
+def plain_trajectory(message: Any) -> Any:
+    """A `CompliantJointTrajectory`'s `nominal()` (its plain path); any other message as it is."""
+    try:
+        from robot_msgs.trajectory import CompliantJointTrajectory
+    except ImportError:  # a robot_msgs from before the type: nothing can be one
+        return message
+    return message.nominal() if isinstance(message, CompliantJointTrajectory) else message
 
 
 def plant_for(name: str) -> Any:
@@ -327,6 +356,7 @@ class _Reference:
 
     @classmethod
     def of(cls, message: Any, joint_names: Sequence[str]) -> _Reference:
+        message = plain_trajectory(message)
         if not isinstance(message, JointTrajectory):
             return cls(None, None, None, len(joint_names))
         columns = [message.joint_index(name) if name in message.joint_names else None for name in joint_names]
@@ -525,7 +555,9 @@ def _meta(
                 {
                     "t": t,
                     "type": type(message).__name__,
-                    "duration_s": float(message.t[-1]) if isinstance(message, JointTrajectory) else None,
+                    "duration_s": float(plain_trajectory(message).t[-1])
+                    if isinstance(plain_trajectory(message), JointTrajectory)
+                    else None,
                 }
                 for t, message in script
             ],
@@ -535,7 +567,7 @@ def _meta(
         key,
         value,
     ) in scene.extras.items():  # the rung's windows and targets: dwell, press_target_n, targets_rad
-        meta[str(key)] = _json_value(value)
+        meta[str(key)] = _json_value(asdict(value) if is_dataclass(value) and not isinstance(value, type) else value)
     if scene.pushes:
         first = scene.pushes[0]
         axis = int(np.argmax(np.abs(first.force_n)))
@@ -545,6 +577,7 @@ def _meta(
     if isinstance(first_message, JointCommandSequence):
         meta["steps_total"] = len(first_message.steps)
     last_t, last_message = script[-1]
+    last_message = plain_trajectory(last_message)
     if isinstance(last_message, JointTrajectory):
         meta["schedule_end_s"] = float(last_t + last_message.t[-1])
     return meta

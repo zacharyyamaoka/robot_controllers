@@ -32,6 +32,16 @@ holds the feed-forward. `tangent` (the default) sends the reference velocity at 
 sends `(p(s + T) - p(s)) / T`, T = `control_period_s`, so the walk lands on the next sample; `secant_mid_ff`
 also reads everything the feed-forward takes from the reference at `s + T/2`, the middle of the hold. Host and
 split feedback still act on the reference at s; split's board damper tracks the secant velocity.
+
+A `CompliantJointTrajectory` (amendment 9, round 2, §9.11.5) is taken wherever a `JointTrajectory` is: its
+`nominal()` is played exactly as a plain trajectory, and with no column the commands are the plain
+trajectory's field for field. Its columns are sampled each tick at each joint's own sample time (clock + that
+joint's lookahead, `gains_at(..., extrapolate="clamp")`, one call per distinct lookahead): on `board`, the
+stiffness and damping cells are sent (NaN = that board's default; an absent column = as without columns); on
+`board_scheduled` a numeric cell replaces the schedule's gain and a NaN cell keeps it; `host` and `split`
+refuse a stiffness or damping column (ValueError, nothing changes) and take a max_effort-only one.
+max_effort, any placement: the column's cell where `max_effort_nm` is None or NaN, the config's where the
+cell is NaN, the smaller of the two otherwise (a trajectory may lower the deployment's cap, never raise it).
 """
 
 from __future__ import annotations
@@ -45,7 +55,7 @@ from typing import Any
 import numpy as np
 from robot_msgs.control import ServoCommand
 from robot_msgs.sensor import JointState
-from robot_msgs.trajectory import JointTrajectory
+from robot_msgs.trajectory import CompliantJointTrajectory, JointTrajectory
 
 from robot_controllers.controllers._sampling import (
     END_TOLERANCE_S,
@@ -178,7 +188,9 @@ class LayoutController:
 
     status: Status
 
-    def __init__(self, trajectory: JointTrajectory, config: LayoutConfig | None = None) -> None:
+    def __init__(
+        self, trajectory: JointTrajectory | CompliantJointTrajectory, config: LayoutConfig | None = None
+    ) -> None:
         self.config = config if config is not None else LayoutConfig()
         layout = self.config.layout
         layout.check(self.config.feedforward, self.config.feedback)
@@ -203,8 +215,22 @@ class LayoutController:
 
     # ── loading an input (build and replace_input) ─────────────────────────────────────────────────────────
 
-    def _load(self, trajectory: JointTrajectory) -> None:
+    def _load(self, message: JointTrajectory | CompliantJointTrajectory) -> None:
         # Everything that can fail is computed before anything is assigned: a refused input changes nothing.
+        columns: CompliantJointTrajectory | None = None
+        trajectory = message
+        if isinstance(message, CompliantJointTrajectory):
+            trajectory = message.nominal()
+            if any(getattr(message, name) is not None for name in ("stiffness", "damping", "max_effort")):
+                # WHY None for a plain one: then every command is the plain path's, exactly
+                columns = message
+            gains = message.stiffness is not None or message.damping is not None
+            if self._fb_at in ("host", "split") and gains:
+                raise ValueError(
+                    f"a {self._fb_at} feedback layout cannot carry a stiffness or damping column (the "
+                    "board's PD is off or fixed there); send the gains as the feedback model's, or a "
+                    "max_effort-only trajectory"
+                )
         sampler = TrajectorySampler(trajectory)
         names = sampler.joint_names
         count = len(names)
@@ -250,6 +276,7 @@ class LayoutController:
             max_effort=max_effort,
         )
         self.trajectory = trajectory
+        self._columns = columns
         self._sampler = sampler
         self._count = count
         # WHY one float when every joint looks as far ahead: that path is today's tick, operation for
@@ -286,6 +313,17 @@ class LayoutController:
     # ── one tick ───────────────────────────────────────────────────────────────────────────────────────────
 
     def tick(self, state: JointState, dt: float) -> tuple[ServoCommand, dict[str, float]]:
+        if self._columns is None:
+            return self._tick(state, dt)
+        held = self._hold
+        command, extras = self._tick(state, dt)
+        if self._hold is not None:
+            if held is None:  # the abort tick: its columns latch with the hold, once (as the compliant JTC)
+                self._hold = self._with_columns(command, self._clock.time + self._lookahead)
+            return self._hold, extras
+        return self._with_columns(command, self._clock.time + self._lookahead), extras
+
+    def _tick(self, state: JointState, dt: float) -> tuple[ServoCommand, dict[str, float]]:
         time = self._clock.advance(dt)
         if self._hold is not None:
             self._selector.check(state)
@@ -410,6 +448,55 @@ class LayoutController:
             values = self._ff(measured_position, measured_velocity, acceleration)
         return np.asarray(values, dtype=np.float64)
 
+    # ── the columns of a CompliantJointTrajectory (§9.11.5) ──────────────────────────────────────────────
+
+    def _gains(
+        self, time: float | np.ndarray
+    ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+        """The active trajectory's (stiffness, damping, max_effort) columns at `time`, or with one time per
+        joint each joint's at its own (one `gains_at` per distinct lookahead); None for a column it does not
+        carry."""
+        columns = self._columns
+        if not self._groups:
+            return columns.gains_at(float(time), extrapolate="clamp")
+        out: list[np.ndarray | None] = [None, None, None]
+        for first, joints in self._groups:
+            sampled = columns.gains_at(float(time[first]), extrapolate="clamp")
+            for index, values in enumerate(sampled):
+                if values is None:
+                    continue
+                if out[index] is None:
+                    out[index] = np.empty(self._count)
+                out[index][joints] = values[joints]
+        return out[0], out[1], out[2]
+
+    def _with_columns(self, command: ServoCommand, time: float | np.ndarray) -> ServoCommand:
+        stiffness, damping, column_cap = self._gains(time)
+        changes: dict[str, Any] = {}
+        if self._fb_at == "board":
+            # a cell is sent as it is (NaN = that board's default); an absent column = as without columns
+            if stiffness is not None:
+                changes["stiffness"] = stiffness
+            if damping is not None:
+                changes["damping"] = damping
+        elif self._fb_at == "board_scheduled":
+            # a numeric cell replaces the schedule's gain; a NaN cell keeps it
+            if stiffness is not None and command.stiffness is not None:
+                changes["stiffness"] = np.where(np.isnan(stiffness), command.stiffness, stiffness)
+            if damping is not None and command.damping is not None:
+                changes["damping"] = np.where(np.isnan(damping), command.damping, damping)
+        if column_cap is not None:
+            config_cap = command.max_effort
+            if config_cap is None:
+                changes["max_effort"] = column_cap
+            else:
+                config_cap = np.asarray(config_cap, dtype=float)
+                changes["max_effort"] = np.where(
+                    np.isnan(column_cap), config_cap,
+                    np.where(np.isnan(config_cap), column_cap, np.minimum(column_cap, config_cap)),
+                )
+        return command.replace(**changes) if changes else command
+
     # ── sampling at one time, or at each joint's own (§4.1) ──────────────────────────────────────────────
 
     def _sample(self, time: float | np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -459,8 +546,9 @@ class LayoutController:
 
     # ── the rest of the controller contract ───────────────────────────────────────────────────────────────
 
-    def replace_input(self, message: JointTrajectory) -> None:
-        """Run `message` from now: its t = 0 is the next tick. Accepted in any status (as ros2's JTC). A
+    def replace_input(self, message: JointTrajectory | CompliantJointTrajectory) -> None:
+        """Run `message` (a JointTrajectory or a CompliantJointTrajectory) from now: its t = 0 is the next
+        tick. Accepted in any status (as ros2's JTC). A
         `plan` layout evaluates the feed-forward on the new trajectory here; its CPU time adds to
         plan_compute_s."""
         self._load(message)

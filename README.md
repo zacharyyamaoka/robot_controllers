@@ -32,6 +32,21 @@ Config switches, all off by default: `continuity_tol_rad` / `continuity_tol_rad_
 controller will be commanding at `at_s`), `start_tolerance_rad` (refuse a start that is off the measured state) and
 `blend_s` (cross-fade into the new trajectory). Details: `docs/CONTRACT.md`, amendment 8.
 
+A trajectory can also carry its own stiffness, damping and torque cap per sample: a robot_msgs
+`CompliantJointTrajectory`. `compliant_trajectory_controller` is the joint trajectory controller's law on its plain
+path (`nominal()`), with those columns in every command; a plain trajectory gets the JTC's commands exactly.
+
+```python
+soft = controller("compliant_trajectory_controller").build(
+    CompliantJointTrajectory(trajectory=trajectory, stiffness=stiffness, damping=damping, max_effort=caps)
+)
+```
+
+`robot-controllers touch` runs the five-bar touch ladder (amendment 9): the JTC as deployed beside two softened
+controllers touching a belt, an item 20 mm early and a post, at 10-340 mm/s on three belt stiffnesses, with and without
+the contact watch, and writes `results/touch/results.json`: first hit and press force, each gearbox's load against its
+rating, and the safe touch speed per controller.
+
 Is the C++ controller the Python one, to the last bit? Wrap either in the call log: a proxy that writes one line per call
 made from outside (inputs and answer, every float as `float.hex()`, the readable state after it), so the same Python
 writes both logs. Two runs are the same when their logs are byte-identical apart from `#` comment lines; the first
