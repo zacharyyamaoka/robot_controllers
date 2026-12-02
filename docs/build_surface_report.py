@@ -16,17 +16,21 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 MEDIA = ROOT / "reports" / "media" / "force-surface-following-2026-12-01"
 OUT = ROOT / "reports" / "media" / "force-surface-following-2026-12-01.html"
-STUDY = ROOT.parent / "bed_level_calibration_agent" / "site" / "analysis" / "sweep-vs-touch.json"
+# WHY absolute() and not resolve(): this checkout is a symlink into bam_ws; the box is its sibling under the link's root
+STUDY = Path(__file__).absolute().parents[2] / "bed_level_calibration_agent" / "site" / "analysis" / "sweep-vs-touch.json"
 
 
 def _b64(path: Path) -> str:
     return base64.b64encode(path.read_bytes()).decode()
 
 
-def video(name: str, caption: str) -> str:
+def video(name: str, caption: str, gif: bool = False) -> str:
+    """An inlined MP4; `gif=True` also inlines the GIF fallback (hero only: the GIFs are 2-4 MB each; the rest sit
+    beside the page in the media folder)."""
+    fallback = (f'<img alt="{html.escape(caption)}" src="data:image/gif;base64,{_b64(MEDIA / (name + ".gif"))}">' if gif
+                else f'<a href="force-surface-following-2026-12-01/{name}.gif">GIF</a>')
     return (f'<figure><video autoplay muted loop playsinline controls preload="auto">'
-            f'<source type="video/mp4" src="data:video/mp4;base64,{_b64(MEDIA / (name + ".mp4"))}">'
-            f'<img alt="{html.escape(caption)}" src="data:image/gif;base64,{_b64(MEDIA / (name + ".gif"))}"></video>'
+            f'<source type="video/mp4" src="data:video/mp4;base64,{_b64(MEDIA / (name + ".mp4"))}">{fallback}</video>'
             f"<figcaption>{caption}</figcaption></figure>")
 
 
@@ -63,7 +67,7 @@ def main() -> None:
     media = json.loads((MEDIA / "media.json").read_text())
     demos = {d["scene"]: d for d in media["demos"]}
     calib = media["calibration"]["result"]
-    study = json.loads(STUDY.read_text())["rows"] if STUDY.exists() else {}
+    study = json.loads(STUDY.read_text())["rows"]  # WHY no fallback: an empty comparison table is worse than an error
     sha = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
 
     def gates(scene):
@@ -108,6 +112,12 @@ def main() -> None:
             ("pitch error (deg)", "pitch_err_deg"), ("plane error p95 over the area (mm)", "plane_err_p95_mm"),
             ("per-sample error RMS (mm)", "sample_err_rms_mm"), ("sim time (s)", "sim_time_s")))
 
+    better = "sweeps" if sw["plane_err_p95_mm"] < t["plane_err_p95_mm"] else "touches"
+    mj_read = (f"Plane error p95 over the area: touches {t['plane_err_p95_mm']:.3f} mm, sweeps {sw['plane_err_p95_mm']:.3f} mm "
+               f"({better} better); pitch error {t['pitch_err_deg']:+.3f}° vs {sw['pitch_err_deg']:+.3f}°; sim time "
+               f"{t['sim_time_s']:.0f} s vs {sw['sim_time_s']:.0f} s. Most of either error is the shared press-in bias "
+               "(the height error); on a flat, rigid belt a plane needs few points, so this demo shows the mechanism "
+               "more than an accuracy win: the box's worlds (sag, crown, bumps, a bad arm) are where density pays.")
     page = f"""<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
 <title>Force surface following</title><style>{CSS}</style></head><body><main>
 <h1>Force surface following and the surface step</h1>
@@ -119,7 +129,7 @@ only ~3 mm before it stops chasing the surface. A 4° ramp is followed without a
 sweeping the belt matches the touch champion on dev (0.048 vs 0.053 mm) and beats it on holdout (0.052 vs 0.123 mm) for
 10 s more per world. Not run on hardware; the box comparison is one seed and tools-scored (the ruler has no sweep verb).</p>
 
-{video('table_edge', 'Hero: slide toward the table edge at 10 N; the surface ends, the controller names the step and holds above it instead of falling. Left: the MuJoCo run as rendered. Right: force (wrist F/T the controller reads, and the sim truth) and the height profile with the controller\\'s surface line.')}
+{video('table_edge', gif=True, caption='Hero: slide toward the table edge at 10 N; the surface ends, the controller names the step and holds above it instead of falling. Left: the MuJoCo run as rendered. Right: force (wrist F/T the controller reads, and the sim truth) and the height profile with the controller’s surface line.')}
 
 <h2>How it works</h2>
 <ul>
@@ -156,13 +166,15 @@ sweeping the belt matches the touch champion on dev (0.048 vs 0.053 mm) and beat
 <ul>
 <li><b>Accuracy:</b> sweeps are as good on dev (0.048 vs 0.053 mm; inside one seed's spread) and clearly better on holdout, driven by the worn belt (0.18 → 0.06 mm), where 16 points miss shape the dense trace sees.</li>
 <li><b>Runtime:</b> sweeps are slower, 82 vs 72 s per world (+13 %), both inside the 180 s gate.</li>
+<li><b>Rails</b> came out a little worse (worst 0.155 vs 0.105 mm): the rail routine is s35's, started from the swept keep-out; not looked into.</li>
 <li><b>Failed ideas, kept:</b> s37's drift correction is worse (0.055). The first scoring run had a rig bug (the sweep lifted to its start height, below a steep belt's end; two holdout collisions, dev 0.121 mm); fixed in the tool and both runs kept. s35 scored through the patched rig equals its ledger row exactly, so the verb changes nothing a touch sees.</li>
 <li><b>Caveat:</b> the landing stiffness is the weak point on the noisy joint-current sensor (one debug run read 29.6 kN/m on a 40 kN/m belt: a 0.1 mm bias).</li>
 </ul>
 <h3>In MuJoCo with the UR5e (a belt 3.7 mm high and pitched 0.8°, hidden)</h3>
 {video('belt_sweep_calibration', 'Three swept rows at 10 N (video at 2x), the same controller; each row is its own episode, so the arm jumps between rows.')}
 <div class=wrap><table><tr><th></th><th>3 x 3 point touches</th><th>3 swept rows</th></tr>{mj_table}</table></div>
-<p class=muted>Belt stiffness read from each landing: {calib['stiffness_n_m']} N/m. Peak force while sweeping {calib['sweep_peak_force_n']} N. Both routines use the same controller and the same estimator (tip height from the encoders + force / stiffness); the plane is a least-squares fit.</p>
+<p>{mj_read}</p>
+<p class=muted>Peak force while sweeping {calib['sweep_peak_force_n']} N. Both routines use the same controller and the same estimator: the encoders' fingertip height while pressing at 10 ± 3 N (no stiffness correction, so both carry the same ~0.3 mm press-in bias); the plane is a least-squares fit.</p>
 {img(MEDIA / 'belt_samples.png', 'Where each routine measured the belt (colour = height).')}
 
 <h2>Decisions made for you</h2>

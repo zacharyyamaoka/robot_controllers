@@ -75,7 +75,7 @@ def _plot_frame(log, upto_t, *, edge_true=None, title=""):
         ax1.text(e.time_s, ax1.get_ylim()[1] * 0.92, "  SURFACE STEP", color=STEP, fontsize=8, fontweight="bold")
     ax2.set_xlabel("fingertip x (mm)")
     ax2.set_ylabel("height z (mm)")
-    ax2.legend(loc="upper right", fontsize=7, frameon=False)
+    ax2.legend(loc="lower left", fontsize=7, frameon=True, framealpha=0.85, edgecolor="none")
     for ax in (ax1, ax2):
         ax.tick_params(labelsize=7, colors=INK)
         for side in ("top", "right"):
@@ -192,20 +192,15 @@ def _true_top(x, y):
     return BELT_TRUTH["height_m"] - (x - 0.47) * math.tan(math.radians(BELT_TRUTH["pitch_deg"]))
 
 
-def _contact_samples(log, k_hat):
-    """Contact heights from the encoders' fingertip (FK of measured joints) + force / stiffness, while following."""
-    r = log.rows
-    follow = (r["phase"] == S.PHASES.index("follow")) & (r["force_n"] > 5.0)
-    return np.column_stack([r["tip_x"][follow], r["tip_y"][follow], r["height_m"][follow] + r["force_n"][follow] / k_hat])
+def _contact_samples(log):
+    """Contact heights: the encoders' fingertip (FK of the measured joints) while pressing at 10 +- 3 N.
 
-
-def _stiffness(log):
-    """Belt stiffness from the landing: force on height over the first 0.15 s after contact (the press-in ramp)."""
+    WHY no force / stiffness correction here (unlike the box's sweeps): the landing's force-on-height ramp is only
+    ~0.25 mm on this arm and the regression came out negative (2026-12-01). Both routines press at the same 10 N, so
+    they share the same press-in bias (~0.25 mm at 40 kN/m); their difference is what this demo compares."""
     r = log.rows
-    c = [e for e in log.events if e.name == "surface_contact"][0]
-    m = (log.t >= c.time_s - 0.02) & (log.t <= c.time_s + 0.15) & (r["force_n"] > 2.0)
-    b = np.polyfit(r["height_m"][m], r["force_n"][m], 1)[0]
-    return float(-b)
+    follow = (r["phase"] == S.PHASES.index("follow")) & (np.abs(r["force_n"] - 10.0) < 3.0)
+    return np.column_stack([r["tip_x"][follow], r["tip_y"][follow], r["height_m"][follow]])
 
 
 def _plane(points):
@@ -219,14 +214,12 @@ def calibration_demo():
     xs = (0.27, 0.47, 0.67)
     # sweeps: three rows across the belt's length, serpentine
     video = _Video("belt_sweep_calibration", (SIZE[0] + PLOT[0], SIZE[1]))
-    sweep_pts, sweep_time, ks, peaks = [], 0.0, [], []
+    sweep_pts, sweep_time, peaks = [], 0.0, []
     for j, y in enumerate(rows_y):
         a, b = ((0.27, y), (0.67, y)) if j % 2 == 0 else ((0.67, y), (0.27, y))
         scene = _belt_scene(f"sweep_row_{j}", a, b)
         log, shots = _run_rendered(scene, j)
-        k = _stiffness(log)
-        ks.append(k)
-        sweep_pts.append(_contact_samples(log, k))
+        sweep_pts.append(_contact_samples(log))
         sweep_time += float(log.t[-1])
         peaks.append(float(np.max(log.rows["contact_truth_n"])))
         for data, t in shots[::2]:  # 2x speed in the video
@@ -238,11 +231,10 @@ def calibration_demo():
     touch_pts, touch_time = [], 0.0
     for y in rows_y:
         for x in xs:
-            scene = dataclasses.replace(_belt_scene("touch", (x, y), (x + 1e-4, y), speed=0.0005))
+            scene = dataclasses.replace(_belt_scene("touch", (x, y), (x + 1e-4, y), speed=0.0001))  # a 1 s dwell at 10 N
             log = S.run_surface(scene, seed=7)
-            k = _stiffness(log)
-            c = _contact_samples(log, k)
-            touch_pts.append(np.median(c[-50:], axis=0))  # the settled press, before the lift
+            c = _contact_samples(log)
+            touch_pts.append(np.median(c[-100:], axis=0))  # the settled press, before the lift
             touch_time += float(log.t[-1])
     touch_pts = np.array(touch_pts)
     truth = {"height_at_centre_mm": BELT_TRUTH["height_m"] * 1e3, "pitch_deg": BELT_TRUTH["pitch_deg"]}
@@ -260,7 +252,6 @@ def calibration_demo():
                         "plane_err_p95_mm": round(float(np.percentile(np.abs(err), 95)) * 1e3, 4),
                         "sample_err_rms_mm": round(float(np.sqrt(np.mean(resid**2))) * 1e3, 4)}
     result["truth"] = truth
-    result["stiffness_n_m"] = [round(k) for k in ks]
     result["sweep_peak_force_n"] = round(max(peaks), 2)
     mp4, gif = video.close()
     # the swept samples and the touches, top view, for the report
