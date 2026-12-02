@@ -68,15 +68,18 @@ from robot_controllers.controllers.joint_trajectory_cpp import (
     CPP_DIR,
     INCLUDE_DIR,
     NUMPY_SINK,
+    CompileFailed,
     _compiler,
     _contiguous,
     _Effects,
     _path_abort,
     _trajectory_arrays,
     cache_dir,
+    first_line,
     hold_error,
     joint_vector,
     replay_effects,
+    why_cpp_cannot_run,
 )
 
 SHIM = CPP_DIR / "branching_jtc_capi.cpp"
@@ -200,12 +203,24 @@ def build_library() -> Path:
         command = [compiler, *COMPILE_FLAGS, f"-I{CPP_DIR / 'include'}", str(SHIM), "-o", temporary]
         result = subprocess.run(command, capture_output=True, text=True, check=False)
         if result.returncode != 0:
-            raise RuntimeError(f"building {SHIM.name} failed ({' '.join(command)}):\n{result.stderr}")
+            raise CompileFailed(
+                f"building {SHIM.name} failed ({' '.join(command)}):\n{result.stderr}",
+                first_line(result.stderr),
+            )
         os.replace(temporary, target)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
     return target
+
+
+def cpp_available(*args, **kwargs) -> str:
+    """robot_msgs.language's check 5 for BranchingJointTrajectoryControllerCpp (robot-sdk.toml
+    [[implementations]]): called with the controller's build arguments (the trajectory may be None), or none;
+    "" or one sentence (joint_trajectory_cpp.why_cpp_cannot_run)."""
+    return why_cpp_cannot_run(
+        "branching joint trajectory controller", load_library, "rc_bjtc_max_joints", args, kwargs
+    )
 
 
 def load_library() -> ctypes.CDLL:

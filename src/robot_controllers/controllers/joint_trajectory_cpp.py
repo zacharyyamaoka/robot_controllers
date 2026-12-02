@@ -316,11 +316,23 @@ def cache_dir() -> Path:
     return base / "robot_controllers"
 
 
+class NoCompiler(RuntimeError):
+    """No C++ compiler on this machine ($CXX, c++, g++, clang++) and no prebuilt library named."""
+
+
+class CompileFailed(RuntimeError):
+    """The compiler ran and refused the sources; `first_line` is the first line it wrote to stderr."""
+
+    def __init__(self, message: str, first_line: str) -> None:
+        super().__init__(message)
+        self.first_line = first_line
+
+
 def _compiler() -> str:
     for name in (os.environ.get("CXX"), "c++", "g++", "clang++"):
         if name and shutil.which(name):
             return shutil.which(name)  # type: ignore[return-value]
-    raise RuntimeError(
+    raise NoCompiler(
         "joint_trajectory_controller_cpp needs a C++17 compiler (c++, g++ or clang++) to build its law on "
         "first use, or ROBOT_CONTROLLERS_JTC_LIB pointing at a built librobot_controllers_jtc.so"
     )
@@ -351,12 +363,70 @@ def build_library() -> Path:
         command = [compiler, *COMPILE_FLAGS, f"-I{CPP_DIR / 'include'}", str(SHIM), "-o", temporary]
         result = subprocess.run(command, capture_output=True, text=True, check=False)
         if result.returncode != 0:
-            raise RuntimeError(f"building {SHIM.name} failed ({' '.join(command)}):\n{result.stderr}")
+            raise CompileFailed(
+                f"building {SHIM.name} failed ({' '.join(command)}):\n{result.stderr}",
+                first_line(result.stderr),
+            )
         os.replace(temporary, target)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
     return target
+
+
+def first_line(text: str) -> str:
+    """The first non-blank line of `text`, cut to 200 characters: what a one-sentence why can carry."""
+    for line in text.splitlines():
+        if line.strip():
+            line = line.strip()
+            return line if len(line) <= 200 else line[:199] + "\u2026"
+    return "(it wrote nothing)"
+
+
+def trajectory_joints(args: tuple, kwargs: dict) -> int | None:
+    """How many joints the trajectory among a controller's build arguments has, or None when there is none to
+    read (no trajectory, or one the constructor itself will refuse with the same error on either side)."""
+    trajectory = args[0] if args else kwargs.get("trajectory")
+    names = getattr(trajectory, "joint_names", None)
+    if names is None:
+        # a ConditionalJointTrajectory carries its joints on the trajectory it wraps
+        names = getattr(getattr(trajectory, "trajectory", None), "joint_names", None)
+    try:
+        return None if names is None else len(names)
+    except TypeError:
+        return None
+
+
+def why_cpp_cannot_run(what: str, load, max_joints: str, args: tuple, kwargs: dict) -> str:
+    """The language line's cpp_available for one twin: "" when `load()` gives a library and the build
+    arguments fit it, else one plain sentence saying why not. Never raises for no compiler, a failed compile,
+    a library that cannot be loaded or too many joints.
+
+    WHY no trailing period: robot_msgs.language puts the sentence inside its own ("...does not count here:
+    <why>. Either ..."), and a period here would print as "..".
+    WHY the library check comes first: called with no arguments (choose() with none) and with the build
+    arguments it must give the same sentence when C++ cannot run at all, so joints are counted after."""
+    try:
+        library = load()
+    except NoCompiler:
+        return (
+            "no C++ compiler found (looked for $CXX, c++, g++ and clang++), "
+            f"so the C++ {what} cannot be built here"
+        )
+    except CompileFailed as error:
+        return f"the C++ {what} failed to compile: {error.first_line}"
+    except (OSError, RuntimeError) as error:
+        return f"the C++ {what} library could not be loaded: {first_line(str(error))}"
+    joints, limit = trajectory_joints(args, kwargs), int(getattr(library, max_joints)())
+    if joints is not None and joints > limit:
+        return f"the trajectory has {joints} joints, more than the {limit} the C++ {what} holds"
+    return ""
+
+
+def cpp_available(*args, **kwargs) -> str:
+    """robot_msgs.language's check 5 for JointTrajectoryControllerCpp (robot-sdk.toml [[implementations]]):
+    called with the controller's build arguments, or none; "" or one sentence (see why_cpp_cannot_run)."""
+    return why_cpp_cannot_run("joint trajectory controller", load_library, "rc_jtc_max_joints", args, kwargs)
 
 
 def load_library() -> ctypes.CDLL:

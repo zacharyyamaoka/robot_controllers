@@ -44,4 +44,32 @@ with logged(controller, "python.log") as jtc: run(jtc)               # use the p
 # python -m robot_controllers.controllers.call_log compare python.log cpp.log     exit 0 = same, 1 = different
 ```
 
+### Python or C++: one line
+
+Both joint trajectory controllers have a C++ twin, and a stack picks the language with one line through
+`robot_msgs.language`. You ask for the Python reference; the line builds the twin when C++ counts here (a row in
+`robot-sdk.toml`, a parity test naming both sides, and `cpp_available()` answering `""`), else the Python, and says why.
+
+```python
+from robot_msgs.language import Language
+
+LANGUAGE = "cpp"                                         # or "python", or {"*": "cpp", "branching": "python"}
+language = Language.of(LANGUAGE)
+jtc = language.build("jtc", JointTrajectoryController, trajectory, config)
+branching = language.build("branching", BranchingJointTrajectoryController, trajectory, config)
+print(language.report())
+```
+
+With `{"*": "cpp", "branching": "python"}` the report reads (paths shortened):
+
+```
+language: asked cpp; 1 of 2 parts ran C++
+  jtc        asked cpp     ran cpp     robot_controllers.controllers.joint_trajectory_cpp:JointTrajectoryControllerCpp  (C++ counts: ... held equal by test_cpp_parity.py)
+  branching  asked python  ran python  robot_controllers.controllers.branching_jtc:BranchingJointTrajectoryController  (branching="python" on the line)
+```
+
+With no C++ compiler, a compile that fails, or more than 64 joints, the Python runs and the row carries that sentence;
+`Language("cpp", strict=True)` refuses to start instead. The proof that the two languages are the same is the call
+log above: one seeded run per language, and `compare` finds the two logs identical (`tests/test_language_rows.py`).
+
 See `docs/CONTRACT.md` for the build contract and `results/` for the latest ladder results.

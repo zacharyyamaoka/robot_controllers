@@ -1222,3 +1222,29 @@ Python laws. Each is now the Python's behaviour:
    `rc_jtc_features()` is 4, `rc_jtc_abi_version()` stays 1. Branching: the calls above and `rc_bjtc_features()` (2),
    `rc_bjtc_set_tolerance`, `rc_bjtc_set_time2`, `rc_bjtc_time_mark`, `rc_bjtc_set_status`, `rc_bjtc_starts`;
    `rc_bjtc_abi_version()` stays 1. Every earlier symbol keeps its signature.
+
+## Amendment 13 (2026-12-02: the language line's rows, `cpp_available`, the call log; additive)
+
+Zach, 2026-11-25: "Switching between python and cpp should be a single line change in your robotics stack"; 2026-12-02:
+"for the same inputs we get the same outputs, and its faster". `robot_msgs.language` (robot_msgs 0.19) is that line; this
+package declares its two switchable parts to it.
+
+1. **Two `[[implementations]]` rows in `robot-sdk.toml`**, one per controller, each with `python` (the reference and the
+   lookup key), `cpp` (the ctypes adapter class), `cpp_available` and `parity = "tests/test_cpp_parity*.py"`:
+   `JointTrajectoryController` -> `JointTrajectoryControllerCpp`, `BranchingJointTrajectoryController` ->
+   `BranchingJointTrajectoryControllerCpp`. The line reads the parity files and never runs them; it stops at the first
+   test file that names both sides, smallest first (today `test_cpp_parity.py` for both).
+2. **`cpp_available(*args, **kwargs)`** in `joint_trajectory_cpp.py` and `branching_jtc_cpp.py`, called with the
+   controller's build arguments or none (`trajectory` may be None for the branching controller). It loads the library
+   (building it into the cache on first use, as the constructor would) and answers `""`, or one sentence with no
+   trailing period (the line wraps it in its own sentence): no C++ compiler found ($CXX, c++, g++, clang++), the C++
+   controller failed to compile: <the compiler's first stderr line>, the library could not be loaded: <first line>, or
+   the trajectory has N joints, more than the 64 the C++ controller holds. The library check comes first, so with no
+   arguments and with build arguments the sentence is the same when C++ cannot run at all. It never raises for these
+   cases; the exceptions `NoCompiler` and `CompileFailed` (both RuntimeError, messages unchanged) let it tell them apart.
+3. **Asked python, nothing of C++ is touched**: no adapter module is imported, no library loaded, nothing compiled (the
+   rows are read from `robot-sdk.toml`, not by importing the twins).
+4. **The call log is the proof across languages** (`controllers/call_log.py`): the same seeded scenario per controller
+   built once through the line asked "python" and once asked "cpp" writes byte-identical logs apart from `#` comment
+   lines, whose first names the implementation that ran; a twin command one ULP off at one tick is reported as "the
+   controller answered differently to identical inputs". Ruler: `tests/test_language_rows.py`.
