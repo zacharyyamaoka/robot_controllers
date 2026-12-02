@@ -891,3 +891,35 @@ unchanged (`source: real` rows in the grade ledger).
   `/home/bam/arm_motion_bench/outputs/ARM_POWERED` exists, or `rackq list` shows a job RUNNING, no pytest pool, sweep or
   grade starts; finish the step in hand at 1 worker and wait. Always `taskset -c 2-5,16,17`, at most 2 workers.
 
+
+
+## Amendment 6 (2026-12-01: force-controlled surface following and the surface step; additive)
+
+Zach, 2026-12-01: *"drag your hand along the surface like a spring"* (as scrubbing robots do), *"not position control
+along the surface normal — keep a set normal force"*, and *"surface step detection"* inside the controller: a step
+(the surface ends or drops away: a jump in height, a loss of force) is a named event, after which the controller
+stops chasing the surface down instead of falling. Proof: videos of the UR5e + Robotiq in MuJoCo (table slide,
+table edge, column edge) and a continuous-sweep belt calibration compared with the point touches.
+
+1. **`surface_following_controller`** (`controllers/surface_following.py`), box `PoseTrajectory → ServoCommand`,
+   runs_on host. Hybrid force/motion in admittance form on the joint position reference: normal speed = (f − f_set)/D
+   plus the surface model's slope fed forward, contact lost → descend at the search speed, never below the fitted
+   surface minus `max_drop_m`; tangential axes and orientation tracked by damped-least-squares differential IK;
+   output position + velocity to the board's PD with a gravity feed-forward (`config.feedforward`). The arm's
+   kinematics are a pure function in its config (`Kinematics`: q → position, rotation, 6×n jacobian), as §3.1.
+2. **`observe_wrench(wrench)`** — an optional method beside `tick`, as `replace_input` is: the tool's external wrench
+   (force N, torque N·m) in the tool frame, as the wrist F/T reads it (untared). A loop that has an F/T calls it
+   before each `tick`. WHY a method and not a field of the state: `tick(state: JointState, dt)` is robot_msgs'
+   `JointController` protocol, unchanged; a controller without it never sees a wrench.
+3. **`SurfaceStepDetector`** (same module, usable alone on a recorded trace): a running least-squares line of the
+   contact height over the last `window_m` of travel (samples with the force in its good band); level until the
+   window spans half its length. Step down = force < `loss_fraction`·f_set AND height < fit − `step_tolerance_m`
+   for `debounce_s`; step up = the mirror with `rise_fraction`. Event `surface_step` with the edge (last good
+   contact + `tip_extent_m`), the surface height there and the jump.
+4. **Bench** (`bench/surface.py`): `Ur5ePlant` with a mounted scene (`model_factory`) — the vendored UR5e and its
+   truth, a closed Robotiq 2F-85 as one rigid body with a rounded tip, a wrist F/T (MuJoCo force + torque sensors,
+   σ 1 N noise), the RTDE bus (500 Hz, 1 ms each way), encoder 2^20 counts (2^14 dithered against the surface),
+   and the surface's Coulomb friction applied by the plant (frictionless MuJoCo contacts), as amendment 1.5 did for
+   the planar belt. Scenes `table_slide`, `table_edge`, `column_edge`, `slope`; rungs `SURFACE_RUNGS`
+   (SF1.TableSlide, SF2.TableEdge, SF3.ColumnEdge, SF4.GentleSlope) with their gates, frozen with
+   `tests/test_surface_acceptance.py` before tuning. Not in `ladder()`: the bench's host loop is JointTrajectory-shaped.

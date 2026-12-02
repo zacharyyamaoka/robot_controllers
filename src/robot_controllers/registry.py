@@ -209,6 +209,24 @@ CONTROLLERS: tuple[ControllerSpec, ...] = (
         prior_art=("ros2 motion_primitives_controllers (nearest)", "bam_fivebar_recovery home button"),
     ),
     # ── PoseTrajectory → ServoCommand ─────────────────────────────────────────────────────────────────────
+    # WHY this box (amendment 6): the input is the tool's path; along the surface normal the path only says where
+    # the approach starts, and the force set point replaces it once in contact.
+    ControllerSpec(
+        name="surface_following_controller",
+        title="Surface-following force controller",
+        box=POSE_TRAJECTORY,
+        runs_on="host",
+        summary="Slides the tool along a surface at a set normal force (admittance on the wrist F/T along the "
+        "normal, position along the path), models the surface as it goes and names a surface step when the "
+        "surface ends, then stops chasing it down.",
+        target="robot_controllers.controllers.surface_following:SurfaceFollowingController",
+        config_target="robot_controllers.controllers.surface_following:SurfaceFollowingConfig",
+        prior_art=(
+            "Raibert & Craig 1981 hybrid position/force control",
+            "UR force_mode (admittance on a position-controlled arm)",
+            "Villani & De Schutter 2008, Force control (Springer Handbook of Robotics)",
+        ),
+    ),
     ControllerSpec(
         name="operational_space_controller",
         title="Operational space controller",
