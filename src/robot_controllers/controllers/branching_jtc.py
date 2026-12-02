@@ -47,16 +47,20 @@ from robot_msgs.trajectory import (
     TrajectoryTrigger,
 )
 
-from robot_controllers.controllers._sampling import END_TOLERANCE_S, TrajectorySampler, check_dt
+from robot_controllers.controllers._sampling import TrajectorySampler, check_dt
+from robot_controllers.controllers._switching import (
+    CROSSING_TOLERANCE_S,
+    acceleration_at,
+    overshoot_s,
+    sample_held,
+    start_mismatch,
+)
 from robot_controllers.controllers.joint_trajectory import JointTrajectoryConfig, _TrajectoryStreamer
 
 Guard = Callable[[JointState, Mapping[str, float]], bool]
 """(measured state, signals) -> switch to the branch?"""
 
 EventKind = Literal["trigger", "branch_taken", "branch_declined", "splice", "load", "done"]
-
-CROSSING_TOLERANCE_S = END_TOLERANCE_S
-"""An event this close ahead of the clock counts as crossed (summed dts carry float round-off)."""
 
 _EMPTY: Mapping[str, float] = {}
 
@@ -321,23 +325,8 @@ class BranchingJointTrajectoryController(_TrajectoryStreamer):
     def predicted_accel(self, at_s: float) -> np.ndarray:
         """The active segment's acceleration at `at_s`: its accelerations if it has them, else the slope of
         its velocities (zero for positions alone, which are piecewise linear), zero from its end on."""
-        self._require_segment("predict")
-        trajectory = self.trajectory
-        time = self._segment.start_time + float(at_s)
-        count = len(trajectory)
-        if count < 2 or time + END_TOLERANCE_S >= self._sampler.end_time or time < self._sampler.start_time:
-            return np.zeros(trajectory.n_joints)
-        times = trajectory.t
-        lower = int(np.searchsorted(times, time, side="right")) - 1
-        lower = min(max(lower, 0), count - 2)
-        if trajectory.accelerations is not None:
-            weight = (time - times[lower]) / (times[lower + 1] - times[lower])
-            accelerations = trajectory.accelerations
-            return (1.0 - weight) * accelerations[lower] + weight * accelerations[lower + 1]
-        if trajectory.velocities is not None:
-            span = times[lower + 1] - times[lower]
-            return (trajectory.velocities[lower + 1] - trajectory.velocities[lower]) / span
-        return np.zeros(trajectory.n_joints)
+        segment = self._require_segment("predict")
+        return acceleration_at(self._sampler, segment.start_time + float(at_s))
 
     # --- the tick ---------------------------------------------------------------------------------
 
@@ -404,13 +393,13 @@ class BranchingJointTrajectoryController(_TrajectoryStreamer):
             if segment.branches and crossed(segment.branches[0].at_s):
                 candidates.append((segment.branches[0].at_s, 1))
             splice = self._pending_splice
-            if splice is not None and splice.at_s <= reach:
+            if splice is not None and overshoot_s(segment.clock, splice.at_s) is not None:
                 candidates.append((splice.at_s, 2))
             if not candidates:
                 segment.processed_to = max(segment.processed_to, segment.clock)
                 return
             at_s, order = min(candidates)
-            late_s = max(segment.clock - at_s, 0.0)
+            late_s = overshoot_s(segment.clock, at_s)
             if order == 0:
                 trigger = segment.triggers.pop(0)
                 self._emit("trigger", trigger.name, at_s, {**trigger.payload, "late_s": late_s})
@@ -494,10 +483,7 @@ class BranchingJointTrajectoryController(_TrajectoryStreamer):
 
     @staticmethod
     def _sample(sampler: TrajectorySampler, at_s: float) -> tuple[np.ndarray, np.ndarray]:
-        time = sampler.start_time + at_s
-        position, velocity, _ = sampler.sample(time)
-        if time + END_TOLERANCE_S >= sampler.end_time:
-            velocity = np.zeros_like(position)  # the hold after the end is at rest, as the JTC commands it
+        position, velocity, _ = sample_held(sampler, sampler.start_time + at_s)
         return position, velocity
 
     def _check_starts_at(self, sampler: TrajectorySampler, expected: JointState, what: str) -> None:
@@ -506,20 +492,17 @@ class BranchingJointTrajectoryController(_TrajectoryStreamer):
                 f"{what} has joints {sampler.joint_names}, the running trajectory {expected.name}"
             )
         position, velocity, _ = sampler.sample(sampler.start_time)
-        position_error = np.abs(position - expected.position)
-        if not np.all(position_error <= self.continuity_tol_rad):
-            worst = int(np.argmax(position_error))
-            raise SpliceError(
-                f"{what} starts {position_error[worst]:.4g} rad off the predicted position of "
-                f"{sampler.joint_names[worst]} (tolerance {self.continuity_tol_rad:g} rad)"
-            )
-        velocity_error = np.abs(velocity - expected.velocity)
-        if not np.all(velocity_error <= self.continuity_tol_rad_s):
-            worst = int(np.argmax(velocity_error))
-            raise SpliceError(
-                f"{what} starts {velocity_error[worst]:.4g} rad/s off the predicted velocity of "
-                f"{sampler.joint_names[worst]} (tolerance {self.continuity_tol_rad_s:g} rad/s)"
-            )
+        mismatch = start_mismatch(
+            sampler.joint_names,
+            position,
+            velocity,
+            expected.position,
+            expected.velocity,
+            tol_rad=self.continuity_tol_rad,
+            tol_rad_s=self.continuity_tol_rad_s,
+        )
+        if mismatch is not None:
+            raise SpliceError(f"{what} {mismatch.off('predicted')}")
 
     def _check_branches(self, owner: TrajectorySampler, branches: tuple[Branch, ...]) -> None:
         """Each branch, and each nested one on its own clock, starts at its owner's state at its at_s."""
