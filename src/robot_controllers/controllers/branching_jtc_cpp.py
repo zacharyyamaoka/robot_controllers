@@ -20,8 +20,13 @@ WHY its own library (`librobot_controllers_bjtc-<hash>.so`, built from `cpp/bran
 use into the same cache as the JTC's): the JTC's C ABI stays exactly as the bam_ws moteus node links it.
 `$ROBOT_CONTROLLERS_BJTC_LIB` points at a library built elsewhere.
 
-One difference, deliberate (CONTRACT amendment 2 item 5, as the C++ JTC): a state missing one of the
-trajectory's joints raises its KeyError before the clock advances (the Python law advances first).
+Where the Python law reads a Python object, so does the twin, at the same point (CONTRACT amendment 11): the
+measured state after the events of the tick (a guard that raises wins over a state that cannot be read), a
+trigger's payload as it fires (a callback, so a later change to the caller's dict does not show), a plan
+member's attributes where the Python's checks read them (a member that raises is staged as a deferred error),
+and the law's numpy warnings and the IndexError of a NaN time are replayed from the law's record. A guard may
+call this controller's inputs mid-tick: the law keeps what the tick holds alive, and a load pauses the tick so
+the state is read again for the joints loaded. Events wait in an unbounded queue, as the Python's list.
 """
 
 from __future__ import annotations
@@ -61,9 +66,12 @@ from robot_controllers.controllers.joint_trajectory_cpp import (
     INCLUDE_DIR,
     _compiler,
     _contiguous,
+    _Effects,
     _path_abort,
     _trajectory_arrays,
     cache_dir,
+    joint_vector,
+    replay_effects,
 )
 
 SHIM = CPP_DIR / "branching_jtc_capi.cpp"
@@ -71,8 +79,12 @@ ABI_VERSION = 1
 _STATUS = ("running", "done", "aborted")
 _EVENT_KINDS = ("trigger", "branch_taken", "branch_declined", "splice", "load", "done")
 _QUANTITIES = ("position", "velocity")
-_SWITCHED, _HOLD, _IDLE, _BACKLOG = 4, 8, 16, 32
-_GUARD_RAISED = -2
+_SWITCHED, _HOLD, _IDLE, _BACKLOG, _EFFECTS = 4, 8, 16, 32, 64
+_BAD_DT, _GUARD_RAISED, _STATE_CHECK, _STATE_POSITIONS, _FAULT_RAISED, _NEED_STATE, _REENTRANT, _PLAN_RAISED = (
+    -1, -2, -3, -4, -5, -6, -7, -8
+)
+_STATE_CHECK_OK, _STATE_POSITIONS_OK = 1, 2
+_BRANCH_FINE, _BRANCH_BAD_AT, _BRANCH_BAD_NAME, _BRANCH_BAD_NESTED = range(4)
 (
     _NONE,
     _BAD_TRAJECTORY,
@@ -85,13 +97,19 @@ _GUARD_RAISED = -2
     _SETTINGS,
     _NOT_PENDING,
     _BAD_PLAN,
-) = range(11)
-_DRAIN_EVENTS = 1024
-_DRAIN_LIST = 16384
+    _BAD_TRIGGERS,
+    _FAULT,
+) = range(13)
 _TAKEN_REASON, _DROPPED_SPLICE = 1, 2
 
 GUARD = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_longlong)
 """The law asks the guard of a branch: (context, branch reference) -> 1 switch, 0 not, -1 it raised."""
+
+TRIGGER = ctypes.CFUNCTYPE(
+    ctypes.c_int, ctypes.c_void_p, ctypes.c_longlong, ctypes.c_double, ctypes.POINTER(ctypes.c_longlong)
+)
+"""The law asks for a trigger's payload as it fires: (context, trigger reference, late_s, out reference) -> 0,
+or -1 it raised."""
 
 
 class _Event(ctypes.Structure):
@@ -198,6 +216,7 @@ def load_library() -> ctypes.CDLL:
             (library.rc_bjtc_check_size(), _Check),
             (library.rc_bjtc_report_size(), _Report),
         )
+        layouts += ((library.rc_bjtc_effects_size(), _Effects),)
         if any(size != ctypes.sizeof(structure) for size, structure in layouts):
             raise RuntimeError(f"{path}: a struct layout differs from this adapter's")
         _library = library
@@ -250,6 +269,25 @@ def _declare(library: ctypes.CDLL) -> None:
         "rc_bjtc_drain": ([pointer, ctypes.POINTER(_Event), size, longlongs, size], size),
         "rc_bjtc_live_refs": ([pointer, longlongs, size], size),
         "rc_bjtc_live_tags": ([pointer, longlongs, size], size),
+        "rc_bjtc_effects_size": ([], size),
+        "rc_bjtc_set_tolerances": ([pointer, double, double], None),
+        "rc_bjtc_set_time": ([pointer, double], None),
+        "rc_bjtc_set_active_input": ([pointer, integer], None),
+        "rc_bjtc_stage_bad_triggers": ([pointer, integer, longlong], integer),
+        "rc_bjtc_stage_branch2": ([pointer, integer, double, longlong, longlong, integer, integer, longlong], integer),
+        "rc_bjtc_splice_check": ([pointer, integer, double, ctypes.POINTER(_Check)], integer),
+        "rc_bjtc_arm_check": ([pointer, double, ctypes.POINTER(_Check)], integer),
+        "rc_bjtc_load2": (
+            [pointer, integer, longlong, pointer, pointer, integer, ctypes.POINTER(_Check), pointer], integer
+        ),
+        "rc_bjtc_splice2": ([pointer, integer, integer, double, longlong, ctypes.POINTER(_Check), pointer], integer),
+        "rc_bjtc_arm2": ([pointer, integer, ctypes.POINTER(_Check), pointer], integer),
+        "rc_bjtc_predict2": ([pointer, double, pointer, pointer, pointer], integer),
+        "rc_bjtc_predict_accel2": ([pointer, double, pointer, pointer], integer),
+        "rc_bjtc_tick2": ([pointer, pointer, integer, double, pointer, GUARD, TRIGGER, pointer, pointer], integer),
+        "rc_bjtc_tick_finish": ([pointer, pointer, integer, pointer, pointer], integer),
+        "rc_bjtc_raised_ref": ([pointer], longlong),
+        "rc_bjtc_backlog": ([pointer, ctypes.POINTER(size), ctypes.POINTER(size)], None),
     }
     for name, (argtypes, restype) in signatures.items():
         function = getattr(library, name)
@@ -291,7 +329,7 @@ class BranchingJointTrajectoryControllerCpp:
             raise MemoryError("rc_bjtc_create returned null")
         weakref.finalize(self, self._library.rc_bjtc_destroy, self._handle)
         self._ids = itertools.count(1)
-        # The words and objects the law refers to by number: names, Trigger and Branch objects, exceptions.
+        # The words and objects the law refers to by number: names, Trigger and Branch objects, payloads, errors.
         self._refs: dict[int, object] = {0: ""}
         self._ref_limit = 4096
         # The trajectories the law reads in place, by tag: (trajectory, its arrays), kept alive while read.
@@ -300,18 +338,29 @@ class BranchingJointTrajectoryControllerCpp:
         # Joint-name tuples, interned: the law compares joint names by id.
         self._name_ids: dict[tuple[str, ...], int] = {}
         self._names_by_id: dict[int, tuple[str, ...]] = {}
-        self._backlog: list[ControllerEvent] = []
-        self._events = (_Event * _DRAIN_EVENTS)()
-        self._event_lists = (ctypes.c_longlong * _DRAIN_LIST)()
+        self._events = (_Event * 64)()
+        self._event_lists = (ctypes.c_longlong * 64)()
+        self._waiting_events, self._waiting_entries = ctypes.c_size_t(), ctypes.c_size_t()
         self._check = _Check()
         self._report = _Report()
-        self._selector: JointSelector | None = None  # set by the first accepted load: idle until then
+        self._effects = _Effects()
+        self._effects_address = ctypes.addressof(self._effects)
+        self._segment_loaded = False  # the Python law's `_segment is not None`
+        self._selector: JointSelector | None = None  # set by the first load that reached the law's _load
         self._hold: ServoCommand | None = None
+        self._count = 0
+        self._names: tuple[str, ...] = ()
+        # WHY one block of the largest size, reused tick after tick: a guard may load another trajectory (other
+        # joints) while the law writes the command, and ServoCommand copies every writeable array it is given, so
+        # no command ever aliases it (the earlier-commands rule of tests/parity_kit.py).
+        self._block = np.empty(3 * self._library.rc_bjtc_max_joints())
+        self._block_address = self._block.ctypes.data
         self._tick_state: JointState | None = None
         self._tick_signals: Mapping[str, float] = _EMPTY
         self._guard_error: BaseException | None = None
         self._guard = GUARD(_guard_callback(weakref.ref(self)))
-        self._tick = self._library.rc_bjtc_tick
+        self._trigger = TRIGGER(_trigger_callback(weakref.ref(self)))
+        self._tick = self._library.rc_bjtc_tick2
         if trajectory is not None:
             self.load(trajectory)
 
@@ -327,13 +376,22 @@ class BranchingJointTrajectoryControllerCpp:
 
     @property
     def time_s(self) -> float:
-        """Controller time: the sum of every accepted tick's dt since construction."""
+        """Controller time: the sum of every accepted tick's dt since construction (a plain attribute on the
+        Python law, so it may be written: the next tick adds to what was written)."""
         return self._library.rc_bjtc_time(self._handle)
+
+    @time_s.setter
+    def time_s(self, value: float) -> None:
+        self._library.rc_bjtc_set_time(self._handle, float(value))
 
     @property
     def active_input(self) -> int:
         """-1 until the first load, then +1 per segment started (a load, a splice or a branch taken)."""
         return self._library.rc_bjtc_active_input(self._handle)
+
+    @active_input.setter
+    def active_input(self, value: int) -> None:
+        self._library.rc_bjtc_set_active_input(self._handle, int(value))
 
     # --- inputs ---------------------------------------------------------------------------------------------
 
@@ -361,19 +419,23 @@ class BranchingJointTrajectoryControllerCpp:
             limit = self._library.rc_bjtc_max_joints()
             settings_error = ValueError(f"{len(names)} joints; the C++ law holds at most {limit}")
         staged: list[int] = []
-        root = self._stage(trajectory, triggers, branches, sampler, None, staged)
+        root = self._stage_plan(trajectory, sampler, None, triggers, branches, staged)
         name_ref = self._ref(name, staged)
         settings = (_contiguous(tolerance), _contiguous(max_effort))
-        code = self._library.rc_bjtc_load(
+        self._push_tolerances()
+        code = self._library.rc_bjtc_load2(
             self._handle,
             root,
             name_ref,
             *(_address(setting) for setting in settings),
             int(settings_error is not None),
             ctypes.byref(self._check),
+            self._effects_address,
         )
-        if code != _NONE:
+        self._replay(staged, code)
+        if code not in (_NONE, _BAD_TRIGGERS):
             self._refused(code, staged, what="", settings_error=settings_error)
+        # The Python's _load: the trajectory, the command template, the guard, status running.
         template = ServoCommand(
             name=names, position=np.zeros(len(names)), velocity=np.zeros(len(names)), max_effort=max_effort
         )
@@ -384,13 +446,14 @@ class BranchingJointTrajectoryControllerCpp:
         self._tolerance = tolerance
         self._max_effort = template.max_effort
         self._rest = template.velocity
-        # WHY one block reused tick after tick: ServoCommand copies every writeable array it is given, so no
-        # command ever aliases it (the earlier-commands rule of tests/parity_kit.py).
-        self._block = np.empty((3, len(names)))
-        self._block_address = self._block.ctypes.data
         self._hold = None
         self.status = "running"
         self.message = ""
+        if code == _BAD_TRIGGERS:  # WHY after the load: the Python's _start_segment loads, then sorts and raises
+            error = self._refs[self._check.bad_ref]
+            self._tidy()
+            raise error  # type: ignore[misc]
+        self._segment_loaded = True
         self._tidy()
 
     def replace_input(self, message: JointTrajectory | ConditionalJointTrajectory) -> None:
@@ -408,39 +471,28 @@ class BranchingJointTrajectoryControllerCpp:
         """Switch to `trajectory` when the active clock crosses `at_s` (its t = 0 maps there); raises
         SpliceError, changing nothing, as `BranchingJointTrajectoryController.splice` does."""
         trajectory, triggers, branches = _unpack(trajectory, triggers, branches)
-        bad_time: Exception | None = None
-        try:
-            time = float(at_s)
-        except Exception as error:  # re-raised only if the law gets as far as reading at_s, as Python's
-            bad_time, time = error, math.nan
-        sampler: TrajectorySampler | None = None
-        bad: Exception | None = None
-        try:
-            sampler = TrajectorySampler(trajectory)
-        except Exception as error:
-            bad = error
+        library, handle, check = self._library, self._handle, self._check
+        # The law's checks before the plan is read, in the Python's order: idle, aborted, at_s, in the past.
+        code = library.rc_bjtc_splice_check(handle, 1, math.nan, ctypes.byref(check))
+        if code == _IDLE_REFUSAL:
+            raise SpliceError("cannot splice: no trajectory loaded (load() one first)")
+        if code == _ABORTED:
+            raise SpliceError("the controller aborted and holds where the arm was; load() a new trajectory")
+        time = float(at_s)
+        if library.rc_bjtc_splice_check(handle, 0, time, ctypes.byref(check)) == _PAST:
+            raise SpliceError(
+                f"splice {name!r} at {time!r} s is in the past: the active clock is at {check.clock_s:.4f} s"
+            )
+        sampler = TrajectorySampler(trajectory)
         staged: list[int] = []
-        root = self._stage(trajectory, triggers, branches, sampler, bad, staged)
+        root = self._stage_plan(trajectory, sampler, None, triggers, branches, staged)
         name_ref = self._ref(name, staged)
-        code = self._library.rc_bjtc_splice(
-            self._handle, root, int(bad_time is not None), time, name_ref, ctypes.byref(self._check)
-        )
+        self._push_tolerances()
+        code = library.rc_bjtc_splice2(handle, root, 0, time, name_ref, ctypes.byref(check), self._effects_address)
+        self._replay(staged, code)
         if code == _NONE:
             self._tidy()
             return
-        if code == _IDLE_REFUSAL:
-            self._refused(code, staged, what="splice")
-        if code == _ABORTED:
-            self._discard(staged)
-            raise SpliceError("the controller aborted and holds where the arm was; load() a new trajectory")
-        if code == _BAD_TIME:
-            self._discard(staged)
-            raise bad_time  # type: ignore[misc]
-        if code == _PAST:
-            self._discard(staged)
-            raise SpliceError(
-                f"splice {name!r} at {time!r} s is in the past: the active clock is at {self._check.clock_s:.4f} s"
-            )
         self._refused(code, staged, what=f"splice {name!r}")
 
     def arm_branch(self, branch: Branch | TrajectoryBranch) -> None:
@@ -448,24 +500,27 @@ class BranchingJointTrajectoryControllerCpp:
         that does not start at the predicted state there."""
         if isinstance(branch, TrajectoryBranch):
             branch = branch_from_message(branch)
+        library, handle, check = self._library, self._handle, self._check
+        if not self._segment_loaded:
+            raise SpliceError("cannot arm a branch: no trajectory loaded (load() one first)")
+        if library.rc_bjtc_arm_check(handle, branch.at_s, ctypes.byref(check)) == _NOT_PENDING:
+            raise SpliceError(
+                f"branch {branch.name!r} at {branch.at_s} s is in the past: the clock is at {check.clock_s:.4f} s"
+            )
         staged: list[int] = []
-        holder = self._library.rc_bjtc_stage_holder(self._handle)
-        self._stage_branch(holder, branch, staged)
-        code = self._library.rc_bjtc_arm(self._handle, holder, ctypes.byref(self._check))
+        holder = library.rc_bjtc_stage_holder(handle)
+        self._stage_branches(holder, (branch,), staged)
+        self._push_tolerances()
+        code = library.rc_bjtc_arm2(handle, holder, ctypes.byref(check), self._effects_address)
+        self._replay(staged, code)
         if code == _NONE:
             self._tidy()
             return
-        if code == _NOT_PENDING:
-            self._discard(staged)
-            raise SpliceError(
-                f"branch {branch.name!r} at {branch.at_s} s is in the past: the clock is at "
-                f"{self._check.clock_s:.4f} s"
-            )
         self._refused(code, staged, what="arm a branch")
 
     def disarm(self, name: str) -> bool:
         """Remove the active segment's pending branches named `name`; False when there was none."""
-        if self._selector is None:
+        if not self._segment_loaded:
             return False
         count = self._library.rc_bjtc_branch_names(self._handle, None, 0)
         if count == 0:
@@ -481,20 +536,28 @@ class BranchingJointTrajectoryControllerCpp:
     def predicted_state(self, at_s: float) -> JointState:
         """What the active segment commands at `at_s` on its clock: position and velocity (at rest from its end
         on, as the hold)."""
-        if self._selector is None:
+        if not self._segment_loaded:
             raise SpliceError("cannot predict: no trajectory loaded (load() one first)")
         at_s = float(at_s)
         position, velocity = np.empty(self._count), np.empty(self._count)
-        self._library.rc_bjtc_predict(self._handle, at_s, position.ctypes.data, velocity.ctypes.data)
+        found = self._library.rc_bjtc_predict2(
+            self._handle, at_s, position.ctypes.data, velocity.ctypes.data, self._effects_address
+        )
+        if found & 2:
+            replay_effects(self._effects)
         return JointState(name=self._names, position=position, velocity=velocity)
 
     def predicted_accel(self, at_s: float) -> np.ndarray:
         """The active segment's acceleration at `at_s` (see `BranchingJointTrajectoryController`)."""
-        if self._selector is None:
+        if not self._segment_loaded:
             raise SpliceError("cannot predict: no trajectory loaded (load() one first)")
         at_s = float(at_s)
         acceleration = np.empty(self._count)
-        self._library.rc_bjtc_predict_accel(self._handle, at_s, acceleration.ctypes.data)
+        found = self._library.rc_bjtc_predict_accel2(
+            self._handle, at_s, acceleration.ctypes.data, self._effects_address
+        )
+        if found & 2:
+            replay_effects(self._effects)
         return acceleration
 
     # --- the tick -------------------------------------------------------------------------------------------
@@ -503,39 +566,47 @@ class BranchingJointTrajectoryControllerCpp:
         self, state: JointState, dt: float, signals: Mapping[str, float] | None = None
     ) -> tuple[ServoCommand, dict[str, float]]:
         dt = check_dt(dt)
-        selector = self._selector
-        if selector is None:
-            self._tick(self._handle, None, dt, None, self._guard, None)  # idle: only time_s moves
-            rest = np.zeros(len(state.name))
+        if not self._segment_loaded:
+            code = self._tick(self._handle, None, 0, dt, None, self._guard, self._trigger, None, self._effects_address)
+            if code == _REENTRANT:
+                raise RuntimeError("tick() was called from inside this controller's own tick (a guard)")
+            rest = np.zeros(len(state.name))  # idle: hold where the arm is measured, at rest, feed-forward 0
             return ServoCommand(name=state.name, position=np.array(state.position), velocity=rest), {}
-        if self._tolerance is not None:
-            measured = np.ascontiguousarray(selector.positions(state), dtype=np.float64)
-            address = measured.ctypes.data
-        else:
-            selector.check(state)
-            address = None
+        address, read, errors = self._read_state(state)
         self._tick_state, self._tick_signals = state, (_EMPTY if signals is None else signals)
         try:
-            code = self._tick(self._handle, address, dt, self._block_address, self._guard, None)
+            code = self._tick(
+                self._handle,
+                address,
+                read,
+                dt,
+                self._block_address,
+                self._guard,
+                self._trigger,
+                None,
+                self._effects_address,
+            )
+            while code == _NEED_STATE:
+                # A guard loaded a trajectory: the Python law reads the state for the joints it holds now.
+                replay_effects(self._effects)
+                self._show_live()
+                address, read, errors = self._read_state(state)
+                code = self._library.rc_bjtc_tick_finish(
+                    self._handle, address, read, self._block_address, self._effects_address
+                )
         finally:
             self._tick_state, self._tick_signals = None, _EMPTY
         if code < 0:
-            if code == _GUARD_RAISED:
-                error, self._guard_error = self._guard_error, None
-                self._adopt_active()
-                self.status = _STATUS[self._library_status()]
-                self.message = self._message()
-                raise error  # type: ignore[misc]
-            raise ValueError(f"dt must be finite and >= 0 s, got {dt!r}")
+            self._raise_from_tick(code, dt, errors)
         if code & _SWITCHED:
             self._adopt_active()
         status = _STATUS[code & 3]
         if status != self.status or code & _SWITCHED:
             self.status = status
             self.message = self._message()
-        if code & _BACKLOG:
-            self._relieve()
-        position, velocity, effort = self._block
+        count = self._count
+        block = self._block
+        position, velocity, effort = block[:count], block[count : 2 * count], block[2 * count : 3 * count]
         if code & _HOLD:  # the hold latched at the abort: the very same command object every tick
             if self._hold is None:
                 self._hold = ServoCommand(
@@ -545,21 +616,21 @@ class BranchingJointTrajectoryControllerCpp:
                     feedforward_effort=self._rest,
                     max_effort=self._max_effort,
                 )
-            return self._hold, {}
-        return (
-            ServoCommand(
+            command = self._hold
+        else:
+            command = ServoCommand(
                 name=self._names,
                 position=position,
                 velocity=velocity,
                 feedforward_effort=effort,
                 max_effort=self._max_effort,
-            ),
-            {},
-        )
+            )
+        if code & _EFFECTS:
+            replay_effects(self._effects)
+        return command, {}
 
     def drain_events(self) -> list[ControllerEvent]:
-        events, self._backlog = self._backlog, []
-        events.extend(self._pull())
+        events = self._pull()
         self._tidy(force=True)
         return events
 
@@ -586,6 +657,63 @@ class BranchingJointTrajectoryControllerCpp:
         result["law_cpu_ns"] = int(self._library.rc_bjtc_law_cpu_ns(self._handle))
         return result
 
+    # --- internals: the tick --------------------------------------------------------------------------------
+
+    def _read_state(self, state: JointState) -> tuple[int | None, int, tuple[BaseException | None, ...]]:
+        """The measured positions the law may need, read now; a failure is raised where the law says the
+        Python's _command_at reads the state (after the tick's events)."""
+        check_error = positions_error = None
+        if self._tolerance is not None:
+            try:
+                self._measured = joint_vector(self._selector.positions(state), self._count)  # type: ignore[union-attr]
+                return self._measured.ctypes.data, _STATE_CHECK_OK | _STATE_POSITIONS_OK, (None, None)
+            except Exception as error:
+                positions_error = error
+            try:
+                self._selector.check(state)  # type: ignore[union-attr]
+                return None, _STATE_CHECK_OK, (None, positions_error)
+            except Exception as error:
+                return None, 0, (error, positions_error)
+        try:
+            self._selector.check(state)  # type: ignore[union-attr]
+            return None, _STATE_CHECK_OK | _STATE_POSITIONS_OK, (None, None)
+        except Exception as error:
+            check_error = error
+        return None, _STATE_POSITIONS_OK, (check_error, None)
+
+    def _raise_from_tick(self, code: int, dt: float, errors: tuple[BaseException | None, ...]) -> None:
+        """The tick stopped where the Python law raised: show what the Python shows there, then raise it."""
+        if code == _BAD_DT:
+            raise ValueError(f"dt must be finite and >= 0 s, got {dt!r}")
+        if code == _REENTRANT:
+            raise RuntimeError("tick() was called from inside this controller's own tick (a guard)")
+        self._show_live()
+        replay_effects(self._effects)  # the warnings before the raise, and a fault's own exception
+        if code == _GUARD_RAISED:
+            error, self._guard_error = self._guard_error, None
+            raise error  # type: ignore[misc]
+        if code == _STATE_CHECK:
+            raise errors[0]  # type: ignore[misc]
+        if code == _STATE_POSITIONS:
+            raise errors[1] if errors[1] is not None else errors[0]  # type: ignore[misc]
+        if code == _PLAN_RAISED:
+            raise self._refs[self._library.rc_bjtc_raised_ref(self._handle)]  # type: ignore[misc]
+        raise RuntimeError(f"the C++ branching law stopped a tick with code {code}")
+
+    def _show_live(self) -> None:
+        """Bring status, message and trajectory up to the law's state mid-tick (what a guard closing over this
+        controller reads, as on the Python law) or after a tick that raised."""
+        report = self._report
+        self._library.rc_bjtc_report(self._handle, ctypes.byref(report))
+        tag = self._library.rc_bjtc_active_tag(self._handle)
+        if tag in self._trajectories and self._trajectories[tag][0] is not self.trajectory:
+            self._adopt_active()
+        if self._selector is None:
+            return
+        status = _STATUS[report.status]
+        self.status = status
+        self.message = self._message()
+
     # --- internals: the plan as data ------------------------------------------------------------------------
 
     def _ref(self, value: object, staged: list[int]) -> int:
@@ -601,46 +729,101 @@ class BranchingJointTrajectoryControllerCpp:
             self._names_by_id[found] = names
         return found
 
-    def _stage(self, trajectory, triggers, branches, sampler, bad, staged: list[int]) -> int:
-        """Hand one trajectory and its plan to the law's staging area (the triggers and branches as given; the
-        law sorts them as _Segment does). Returns its node."""
+    def _push_tolerances(self) -> None:
+        """The continuity tolerances the law checks with: the Python law reads its attributes at every check."""
+        self._library.rc_bjtc_set_tolerances(
+            self._handle, float(self.continuity_tol_rad), float(self.continuity_tol_rad_s)
+        )
+
+    def _stage_node(self, trajectory, sampler, bad, staged: list[int]) -> int:
+        """One trajectory in the law's staging area (`sampler` None: `bad` is why it cannot be run)."""
         library, handle = self._library, self._handle
         if sampler is None:
-            node = library.rc_bjtc_stage_node(
-                handle, 0, 0, None, None, None, None, None, 0, 0, self._ref(bad, staged)
-            )
-        else:
-            arrays = _trajectory_arrays(trajectory)
-            tag = next(self._ids)
-            self._trajectories[tag] = (trajectory, arrays)
-            staged.append(-tag)
-            node = library.rc_bjtc_stage_node(
-                handle,
-                len(trajectory),
-                len(sampler.joint_names),
-                *(_address(array) for array in arrays),
-                tag,
-                self._names_id(sampler.joint_names),
-                0,
-            )
-        for trigger in triggers:
-            library.rc_bjtc_stage_trigger(
-                handle, node, trigger.at_s, self._ref(trigger, staged), self._ref(trigger.name, staged)
-            )
-        for branch in branches:
-            self._stage_branch(node, branch, staged)
+            return library.rc_bjtc_stage_node(handle, 0, 0, None, None, None, None, None, 0, 0, self._ref(bad, staged))
+        arrays = _trajectory_arrays(trajectory)
+        tag = next(self._ids)
+        self._trajectories[tag] = (trajectory, arrays)
+        staged.append(-tag)
+        return library.rc_bjtc_stage_node(
+            handle,
+            len(trajectory),
+            len(sampler.joint_names),
+            *(_address(array) for array in arrays),
+            tag,
+            self._names_id(sampler.joint_names),
+            0,
+        )
+
+    def _stage_triggers(self, node: int, triggers, staged: list[int]) -> None:
+        """A segment's triggers. WHY a failure is staged, not raised: the Python law reads a trigger's at_s only
+        when a segment starts on it (`_Segment` sorts them), and raises there."""
+        library, handle = self._library, self._handle
+        try:
+            for trigger in tuple(triggers):
+                at_s, name = float(trigger.at_s), trigger.name
+                library.rc_bjtc_stage_trigger(handle, node, at_s, self._ref(trigger, staged), self._ref(name, staged))
+        except Exception as error:
+            library.rc_bjtc_stage_bad_triggers(handle, node, self._ref(error, staged))
+
+    def _stage_plan(self, trajectory, sampler, bad, triggers, branches, staged: list[int]) -> int:
+        """Hand one trajectory and its plan to the law's staging area (the triggers and branches as given; the
+        law sorts them as _Segment does). Returns its node."""
+        node = self._stage_node(trajectory, sampler, bad, staged)
+        self._stage_triggers(node, triggers, staged)
+        self._stage_branches(node, branches, staged)
         return node
 
-    def _stage_branch(self, node: int, branch: Branch, staged: list[int]) -> None:
-        sampler, bad = None, None
-        try:
-            sampler = TrajectorySampler(branch.trajectory)
-        except Exception as error:  # raised only if the law's check reaches this branch, as Python's
-            bad = error
-        then = self._stage(branch.trajectory, branch.triggers, branch.branches, sampler, bad, staged)
-        self._library.rc_bjtc_stage_branch(
-            self._handle, node, branch.at_s, self._ref(branch, staged), self._ref(branch.name, staged), then
-        )
+    def _stage_branches(self, root: int, branches, staged: list[int]) -> None:
+        """The branches of `root` and every nested one, each member read as the Python's _check_branches reads
+        it; what raises is staged as that branch's deferred error. WHY a work list and not recursion: the Python
+        law takes plans nested about a thousand deep, which two Python frames a level would not."""
+        library, handle = self._library, self._handle
+        work = [(root, tuple(branches))]
+        while work:
+            node, members = work.pop()
+            for branch in members:
+                branch_ref = self._ref(branch, staged)
+                try:
+                    at_s = float(branch.at_s)
+                except Exception as error:
+                    library.rc_bjtc_stage_branch2(
+                        handle, node, 0.0, branch_ref, 0, -1, _BRANCH_BAD_AT, self._ref(error, staged)
+                    )
+                    continue
+                sampler, bad = None, None
+                try:
+                    trajectory = branch.trajectory
+                    sampler = TrajectorySampler(trajectory)
+                except Exception as error:  # raised only if the law's check reaches this branch, as Python's
+                    trajectory, bad = None, error
+                then = self._stage_node(trajectory, sampler, bad, staged)
+                error_kind, error_ref, name_ref, nested = _BRANCH_FINE, 0, 0, ()
+                try:
+                    name_ref = self._ref(branch.name, staged)
+                except Exception as error:
+                    error_kind, error_ref = _BRANCH_BAD_NAME, self._ref(error, staged)
+                if sampler is not None and error_kind == _BRANCH_FINE:
+                    try:
+                        nested = tuple(branch.branches)
+                    except Exception as error:
+                        error_kind, error_ref = _BRANCH_BAD_NESTED, self._ref(error, staged)
+                    try:
+                        own_triggers = branch.triggers
+                    except Exception as error:
+                        library.rc_bjtc_stage_bad_triggers(handle, then, self._ref(error, staged))
+                    else:
+                        self._stage_triggers(then, own_triggers, staged)
+                library.rc_bjtc_stage_branch2(handle, node, at_s, branch_ref, name_ref, then, error_kind, error_ref)
+                if nested:
+                    work.append((then, nested))
+
+    def _replay(self, staged: list[int], code: int) -> None:
+        """The numpy warnings of a load, splice or arm, and the exception of a fault (the law changed nothing)."""
+        effects = self._effects
+        if effects.count or effects.fault:
+            if code == _FAULT:
+                self._discard(staged)
+            replay_effects(effects)
 
     def _discard(self, staged: list[int]) -> None:
         """A refused call: forget what it staged (the law has already)."""
@@ -652,19 +835,19 @@ class BranchingJointTrajectoryControllerCpp:
 
     def _refused(self, code: int, staged: list[int], *, what: str, settings_error: Exception | None = None):
         """Raise what the Python law raises for the refusal `code` (the law's check says where)."""
-        check = self._check
+        check, refs = self._check, self._refs
         if code == _SETTINGS:
             self._discard(staged)
             raise settings_error  # type: ignore[misc]
         if code == _IDLE_REFUSAL:
             self._discard(staged)
             raise SpliceError(f"cannot {what}: no trajectory loaded (load() one first)")
-        if check.branch:
-            what = f"branch {self._refs[check.branch].name!r}"  # type: ignore[attr-defined]
         if code == _BAD_TRAJECTORY:
-            error = self._refs[check.bad_ref]
+            error = refs[check.bad_ref]
             self._discard(staged)
             raise error  # type: ignore[misc]
+        if check.branch:
+            what = f"branch {refs[check.branch]!r}"
         if code == _OTHER_JOINTS:
             candidate, expected = self._names_by_id[check.names], self._names_by_id[check.expected_names]
             self._discard(staged)
@@ -683,14 +866,27 @@ class BranchingJointTrajectoryControllerCpp:
 
     # --- internals: reading the law back --------------------------------------------------------------------
 
-    def _library_status(self) -> int:
-        self._library.rc_bjtc_report(self._handle, ctypes.byref(self._report))
-        return self._report.status
-
     def _adopt_active(self) -> None:
-        """The law started a segment in a tick: show its trajectory."""
-        self.trajectory = self._trajectories[self._library.rc_bjtc_active_tag(self._handle)][0]
+        """The law started a segment in a tick: show its trajectory (and, as the Python's _load, its joints)."""
+        trajectory = self._trajectories[self._library.rc_bjtc_active_tag(self._handle)][0]
+        self.trajectory = trajectory
         self._hold = None
+        names = trajectory.joint_names
+        if names != self._names:  # a guard's load replaced the segment this switch joined
+            self._set_joints(names)
+
+    def _set_joints(self, names: tuple[str, ...]) -> None:
+        """The command template, the state selector and the path tolerance for `names` (the Python's _load)."""
+        max_effort = per_joint(self._max_effort_setting, names, "max_effort_nm")
+        template = ServoCommand(
+            name=names, position=np.zeros(len(names)), velocity=np.zeros(len(names)), max_effort=max_effort
+        )
+        self._names = template.name
+        self._count = len(names)
+        self._selector = JointSelector(names)
+        self._tolerance = per_joint(self._path_tolerance_setting, names, "path_tolerance_rad")
+        self._max_effort = template.max_effort
+        self._rest = template.velocity
 
     def _message(self) -> str:
         """`message` as the Python law sets it, from the status the C++ law reports."""
@@ -705,17 +901,18 @@ class BranchingJointTrajectoryControllerCpp:
 
     def _pull(self) -> list[ControllerEvent]:
         """Every event the law holds, oldest first, as the Python law's ControllerEvents."""
-        events: list[ControllerEvent] = []
+        library, handle = self._library, self._handle
+        library.rc_bjtc_backlog(handle, ctypes.byref(self._waiting_events), ctypes.byref(self._waiting_entries))
+        count, entries = self._waiting_events.value, self._waiting_entries.value
+        if count == 0:
+            return []
+        if len(self._events) < count:
+            self._events = (_Event * max(count, 2 * len(self._events)))()
+        if len(self._event_lists) < entries:
+            self._event_lists = (ctypes.c_longlong * max(entries, 2 * len(self._event_lists)))()
         buffer, lists = self._events, self._event_lists
-        while True:
-            count = self._library.rc_bjtc_drain(self._handle, buffer, _DRAIN_EVENTS, lists, _DRAIN_LIST)
-            events.extend(self._event(buffer[index], lists) for index in range(count))
-            if count == 0 or self._library.rc_bjtc_event_count(self._handle) == 0:
-                return events
-
-    def _relieve(self) -> None:
-        """The law's event rings are filling: move what they hold here (the Python law's list is unbounded)."""
-        self._backlog.extend(self._pull())
+        moved = library.rc_bjtc_drain(handle, buffer, count, lists, len(lists))
+        return [self._event(buffer[index], lists) for index in range(moved)]
 
     def _event(self, event: _Event, lists) -> ControllerEvent:
         refs = self._refs
@@ -723,7 +920,7 @@ class BranchingJointTrajectoryControllerCpp:
         begin, triggers, branches = event.list_begin, event.dropped_triggers, event.dropped_branches
         late_s = event.late_s
         if kind == "trigger":
-            payload = {**refs[event.aux].payload, "late_s": late_s}  # type: ignore[attr-defined]
+            payload = refs[event.aux]  # built as the trigger fired (the trigger callback)
         elif kind == "branch_declined":
             reason = f"{refs[event.aux]} taken" if event.flags & _TAKEN_REASON else "guard false"
             payload = {"reason": reason}
@@ -746,7 +943,7 @@ class BranchingJointTrajectoryControllerCpp:
             time_s=event.time_s,
             clock_s=event.clock_s,
             segment=refs[event.segment],  # type: ignore[arg-type]
-            payload=payload,
+            payload=payload,  # type: ignore[arg-type]
         )
 
     def _tidy(self, *, force: bool = False) -> None:
@@ -777,6 +974,7 @@ def _guard_callback(owner: weakref.ref):
         if controller is None:
             return 0
         try:
+            controller._show_live()  # a guard closing over the controller sees what the Python's would
             guard = controller._refs[branch].guard
             return 1 if guard(controller._tick_state, controller._tick_signals) else 0
         except BaseException as error:  # re-raised by tick(), after the law stopped where Python's raised
@@ -784,3 +982,24 @@ def _guard_callback(owner: weakref.ref):
             return -1
 
     return ask
+
+
+def _trigger_callback(owner: weakref.ref):
+    """The function the law calls as a trigger fires: the event's payload, copied now as the Python law copies
+    it (`{**trigger.payload, "late_s": late_s}`), so a later change to the caller's dict does not show."""
+
+    def fire(context: int | None, trigger: int, late_s: float, payload_ref) -> int:
+        controller = owner()
+        if controller is None:
+            return 0
+        try:
+            payload = {**controller._refs[trigger].payload, "late_s": late_s}
+            ref = next(controller._ids)
+            controller._refs[ref] = payload
+            payload_ref[0] = ref
+            return 0
+        except BaseException as error:  # re-raised by tick(), after the law stopped where Python's raised
+            controller._guard_error = error
+            return -1
+
+    return fire

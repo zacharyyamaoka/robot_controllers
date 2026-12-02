@@ -57,7 +57,7 @@ void rc_bjtc_stage_clear(void* handle) { law(handle).stage_clear(); }
 int rc_bjtc_stage_node(void* handle, size_t samples, size_t joints, const double* times, const double* positions,
                        const double* velocities, const double* accelerations, const double* effort, long long tag,
                        long long names, long long bad_ref) {
-  if (times == nullptr || positions == nullptr || samples == 0) {
+  if (times == nullptr || (positions == nullptr && joints > 0) || samples == 0) {
     return law(handle).stage_node(nullptr, nullptr, 0, names, bad_ref);
   }
   const robot_controllers::TrajectoryView view{times, positions, velocities, effort, samples, joints};
@@ -159,5 +159,137 @@ size_t rc_bjtc_live_refs(const void* handle, long long* out, size_t capacity) {
 size_t rc_bjtc_live_tags(const void* handle, long long* out, size_t capacity) {
   return law(handle).live_tags(out, capacity);
 }
+
+// --- additions (CONTRACT amendment 11): the Python law's effects, the state read where Python reads it, trigger
+// payloads built as they fire, plan members that raised, re-entrant guards, and an unbounded event queue -------
+
+namespace {
+
+void write_command(const BranchingJointTrajectoryController& controller, double* out) {
+  const std::size_t joints = controller.joints();
+  const double* position = controller.position();
+  const double* velocity = controller.velocity();
+  const double* effort = controller.feedforward_effort();
+  for (std::size_t joint = 0; joint < joints; ++joint) {
+    out[joint] = position[joint];
+    out[joints + joint] = velocity[joint];
+    out[2 * joints + joint] = effort[joint];
+  }
+}
+
+// A tick's code: written command and effects as the adapter reads them (| 64: `effects` was written).
+int finish_code(void* handle, int code, const robot_controllers::EffectsCall& call, double* out,
+                robot_controllers::EffectsOut* effects) {
+  auto& controller = law(handle);
+  if (code < 0) {
+    call.write(effects);
+    return code;
+  }
+  if ((code & BranchingJointTrajectoryController::kIdle) == 0) write_command(controller, out);
+  if (call.any()) {
+    call.write(effects);
+    code |= 64;
+  }
+  return code;
+}
+
+}  // namespace
+
+size_t rc_bjtc_effects_size(void) { return sizeof(robot_controllers::EffectsOut); }
+
+void rc_bjtc_set_tolerances(void* handle, double continuity_tol_rad, double continuity_tol_rad_s) {
+  law(handle).set_tolerances(continuity_tol_rad, continuity_tol_rad_s);
+}
+
+void rc_bjtc_set_time(void* handle, double time_s) { law(handle).set_time_s(time_s); }
+
+void rc_bjtc_set_active_input(void* handle, int active_input) { law(handle).set_active_input(active_input); }
+
+int rc_bjtc_stage_bad_triggers(void* handle, int node, long long error_ref) {
+  return law(handle).stage_bad_triggers(node, error_ref) ? 1 : 0;
+}
+
+// A branch, with `error` a robot_controllers::BranchError (`then` -1 for a branch whose at_s raised).
+int rc_bjtc_stage_branch2(void* handle, int node, double at_s, long long ref, long long name, int then, int error,
+                          long long error_ref) {
+  return law(handle).stage_branch_checked(node, at_s, ref, name, then, error, error_ref) ? 1 : 0;
+}
+
+int rc_bjtc_splice_check(const void* handle, int bad_time, double at_s, robot_controllers::PlanCheck* check) {
+  return static_cast<int>(law(handle).splice_check(bad_time != 0, at_s, check));
+}
+
+int rc_bjtc_arm_check(const void* handle, double at_s, robot_controllers::PlanCheck* check) {
+  return static_cast<int>(law(handle).arm_check(at_s, check));
+}
+
+int rc_bjtc_load2(void* handle, int root, long long name, const double* path_tolerance_rad,
+                  const double* max_effort_nm, int settings_error, robot_controllers::PlanCheck* check,
+                  robot_controllers::EffectsOut* effects) {
+  const robot_controllers::EffectsCall call;
+  const int code = static_cast<int>(law(handle).load(root, name, path_tolerance_rad, max_effort_nm, settings_error != 0, check));
+  call.write(effects);
+  return code;
+}
+
+int rc_bjtc_splice2(void* handle, int root, int bad_time, double at_s, long long name,
+                    robot_controllers::PlanCheck* check, robot_controllers::EffectsOut* effects) {
+  const robot_controllers::EffectsCall call;
+  const int code = static_cast<int>(law(handle).splice(root, bad_time != 0, at_s, name, check));
+  call.write(effects);
+  return code;
+}
+
+int rc_bjtc_arm2(void* handle, int holder, robot_controllers::PlanCheck* check, robot_controllers::EffectsOut* effects) {
+  const robot_controllers::EffectsCall call;
+  const int code = static_cast<int>(law(handle).arm(holder, check));
+  call.write(effects);
+  return code;
+}
+
+// Returns 0 when idle, else 1 | 2 when `effects` was written.
+int rc_bjtc_predict2(const void* handle, double at_s, double* out_position, double* out_velocity,
+                     robot_controllers::EffectsOut* effects) {
+  const robot_controllers::EffectsCall call;
+  if (!law(handle).predicted_state(at_s, out_position, out_velocity)) return 0;
+  if (!call.any()) return 1;
+  call.write(effects);
+  return 3;
+}
+
+int rc_bjtc_predict_accel2(const void* handle, double at_s, double* out_acceleration,
+                           robot_controllers::EffectsOut* effects) {
+  const robot_controllers::EffectsCall call;
+  if (!law(handle).predicted_accel(at_s, out_acceleration)) return 0;
+  if (!call.any()) return 1;
+  call.write(effects);
+  return 3;
+}
+
+// One tick with the state read in advance (`state`: StateRead bits) and trigger payloads built by `trigger` as
+// they fire. Returns BranchingJointTrajectoryController::tick's code (| 64 when `effects` was written; always
+// written for a negative code). kNeedState: read the state again and call rc_bjtc_tick_finish.
+int rc_bjtc_tick2(void* handle, const double* measured_positions, int state, double dt, double* out,
+                  robot_controllers::GuardFn guard, robot_controllers::TriggerFn trigger, void* context,
+                  robot_controllers::EffectsOut* effects) {
+  auto* held = static_cast<Handle*>(handle);
+  const robot_controllers::EffectsCall call;
+  const long long started = thread_cpu_ns();
+  const int code = held->controller.tick(measured_positions, state, dt, guard, trigger, context);
+  held->law_cpu_ns = thread_cpu_ns() - started;
+  return finish_code(handle, code, call, out, effects);
+}
+
+int rc_bjtc_tick_finish(void* handle, const double* measured_positions, int state, double* out,
+                        robot_controllers::EffectsOut* effects) {
+  const robot_controllers::EffectsCall call;
+  const int code = law(handle).tick_finish(measured_positions, state);
+  return finish_code(handle, code, call, out, effects);
+}
+
+long long rc_bjtc_raised_ref(const void* handle) { return law(handle).raised_ref(); }
+
+// How many events wait and how many list entries they carry (the room rc_bjtc_drain needs).
+void rc_bjtc_backlog(const void* handle, size_t* events, size_t* entries) { law(handle).backlog(events, entries); }
 
 }  // extern "C"

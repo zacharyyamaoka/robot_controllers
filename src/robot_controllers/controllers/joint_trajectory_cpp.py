@@ -23,8 +23,11 @@ ship inside the package; the first build writes `librobot_controllers_jtc-<hash>
 keyed by the sources and flags so an edit rebuilds. `$ROBOT_CONTROLLERS_JTC_LIB` points at a library built
 elsewhere (the CMake build in `cpp/CMakeLists.txt`).
 
-One difference, deliberate (CONTRACT amendment 2 item 5): a state missing one of the trajectory's joints raises
-its KeyError before the clock advances (the Python law advances first).
+What the Python law does beside its numbers is the twin's too (CONTRACT amendment 11): the law records where the
+Python would raise (an IndexError out of the sampler at a NaN time, the float power of a very short or very long
+blend) and which numpy operations would warn, and this adapter raises and warns from that record (`numpy.geterr()`
+decides warn, raise, ignore, as for numpy itself). The measured state is read where the Python law reads it: a
+state that cannot be read raises after the clock, the switch and the sample, as the Python tick does.
 """
 
 from __future__ import annotations
@@ -38,6 +41,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import warnings
 import weakref
 from pathlib import Path
 
@@ -62,7 +66,7 @@ INCLUDE_DIR = CPP_DIR / "include" / "robot_controllers"
 HEADER = INCLUDE_DIR / "joint_trajectory_controller.hpp"
 SHIM = CPP_DIR / "jtc_capi.cpp"
 ABI_VERSION = 1
-FEATURES = 2  # rc_jtc_features(): contract v2
+FEATURES = 3  # rc_jtc_features(): contract v2, and the Python law's effects (amendment 11)
 # WHY these flags: -ffp-contract=off keeps (1 - w) * a + w * b free of fused multiply-adds, so the samples
 # round exactly as numpy's; -O2 without -ffast-math keeps IEEE semantics (NaN measurements must stay NaN).
 COMPILE_FLAGS = ("-std=c++17", "-O2", "-fPIC", "-shared", "-ffp-contract=off", "-fno-fast-math")
@@ -83,6 +87,11 @@ _REASONS = (
     "bad_trajectory",
 )
 _DEFERRED_ERROR = 7
+_FAULT = 8
+_TICK_STATE_CHECK, _TICK_STATE_POSITIONS, _TICK_FAULT = -3, -4, -5
+_EFFECTS = 16  # rc_jtc_tick4: the effects block was written
+_STATE_CHECK_OK, _STATE_POSITIONS_OK = 1, 2
+_EFFECTS_CAPACITY = 512  # PythonEffects::kCapacity
 _EVENT_KINDS = ("activated", "replaced", "refused", "done", "aborted")
 _QUANTITIES = ("position", "velocity")
 _MEASURED_NONE, _MEASURED_POSITIONS, _MEASURED_UNREADABLE, _MEASURED_RAISES = range(4)
@@ -116,6 +125,88 @@ class _SubmitResult(ctypes.Structure):
         ("tolerance", ctypes.c_double),
         ("clock_s", ctypes.c_double),
     ]
+
+
+class _Effects(ctypes.Structure):
+    """robot_controllers::EffectsOut: where the Python law raises, and the numpy calls that warn, of one call."""
+
+    _fields_ = [
+        ("fault", ctypes.c_int),
+        ("fault_at", ctypes.c_int),
+        ("fault_value", ctypes.c_double),
+        ("count", ctypes.c_int),
+        ("pad", ctypes.c_int),
+        ("entries", ctypes.c_ushort * _EFFECTS_CAPACITY),
+    ]
+
+
+_NUMPY_OPS = (
+    "add",
+    "subtract",
+    "multiply",
+    "divide",
+    "scalar add",
+    "scalar subtract",
+    "scalar multiply",
+    "scalar divide",
+)
+# numpy's order for one ufunc call: divide by zero, overflow, underflow, invalid (numpy's _error_handler).
+_NUMPY_FLAGS = ((1, "divide", "divide by zero"), (2, "over", "overflow"), (4, "under", "underflow"), (8, "invalid", "invalid value"))
+
+
+def replay_effects(effects: _Effects) -> None:
+    """Warn (or raise, as `numpy.geterr()` says) for each numpy call the law recorded, then raise where the
+    Python law raised. WHY replayed here: the C++ computes the same IEEE doubles in silence; numpy reports them
+    through warnings and `errstate`, which a caller may turn into errors (`python -W error`)."""
+    entries = effects.entries
+    count = effects.fault_at if effects.fault else effects.count
+    if count:
+        modes = np.geterr()
+        for index in range(count):
+            entry = entries[index]
+            operation = _NUMPY_OPS[entry >> 8]
+            for bit, key, words in _NUMPY_FLAGS:
+                if not entry & bit:
+                    continue
+                mode = modes[key]
+                if mode == "ignore":
+                    continue
+                message = f"{words} encountered in {operation}"
+                if mode == "raise":
+                    raise FloatingPointError(message)
+                if mode == "call":
+                    np.geterrcall()(words, bit)  # type: ignore[misc]
+                elif mode == "log":
+                    np.geterrcall().write(f"Warning: {message}\n")  # type: ignore[union-attr]
+                elif mode == "print":
+                    print(f"Warning: {message}")
+                else:
+                    warnings.warn(message, RuntimeWarning, stacklevel=3)
+    if effects.fault:
+        raise_fault(effects.fault, effects.fault_value)
+
+
+def raise_fault(fault: int, value: float) -> None:
+    """Raise what the Python law raises there, by doing what it does (so the class and message are its own)."""
+    if fault == 1:
+        [value][1]  # noqa: B018  # bisect_right(times, nan) runs off the end: IndexError
+    elif fault == 2:
+        0.0 / value**2  # noqa: B018  # the square underflowed to 0: ZeroDivisionError
+    elif fault == 3:
+        value**2  # noqa: B018  # the float power overflows: OverflowError
+    raise RuntimeError(f"the C++ law reported fault {fault} ({value!r}) where the Python law raises")
+
+
+def joint_vector(raw: object, count: int) -> np.ndarray:
+    """A measured position vector as the C++ law reads it: `count` float64s. WHY not just a conversion: the
+    Python law subtracts it from a (count,) array, so numpy broadcasts one value over every joint, or raises
+    its own ValueError for a length it cannot broadcast; the law must never read past the end of a short one."""
+    values = raw if isinstance(raw, np.ndarray) else np.asarray(raw)
+    if values.shape == (count,):
+        return np.ascontiguousarray(values, dtype=np.float64)
+    shape = np.subtract(np.zeros(count), values).shape  # raises exactly as the Python law's arithmetic would
+    flat = np.ascontiguousarray(np.broadcast_to(values, shape), dtype=np.float64).reshape(-1)
+    return np.ascontiguousarray(flat[:count])
 
 
 _library: ctypes.CDLL | None = None
@@ -186,8 +277,10 @@ def load_library() -> ctypes.CDLL:
         if not hasattr(library, "rc_jtc_features") or library.rc_jtc_features() < FEATURES:
             raise RuntimeError(f"{path} predates contract v2 (no rc_jtc_features() >= {FEATURES}); rebuild it")
         _declare(library)
-        if library.rc_jtc_event_size() != ctypes.sizeof(_Event) or (
-            library.rc_jtc_submit_result_size() != ctypes.sizeof(_SubmitResult)
+        if (
+            library.rc_jtc_event_size() != ctypes.sizeof(_Event)
+            or library.rc_jtc_submit_result_size() != ctypes.sizeof(_SubmitResult)
+            or library.rc_jtc_effects_size() != ctypes.sizeof(_Effects)
         ):
             raise RuntimeError(f"{path}: the event or submit-result layout differs from this adapter's")
         _library = library
@@ -244,6 +337,15 @@ def _declare(library: ctypes.CDLL) -> None:
         "rc_jtc_drain": ([pointer, ctypes.POINTER(_Event), size], size),
         "rc_jtc_live_refs": ([pointer, ctypes.POINTER(longlong), size], size),
         "rc_jtc_live_tags": ([pointer, ctypes.POINTER(longlong), size], size),
+        "rc_jtc_effects_size": ([], size),
+        "rc_jtc_tick4": ([pointer, pointer, integer, double, pointer, pointer], integer),
+        "rc_jtc_predict2": ([pointer, double, pointer, pointer, pointer, pointer], integer),
+        "rc_jtc_submit2": (
+            [pointer, longlong, size, size, pointer, pointer, pointer, pointer, pointer, longlong, integer, double,
+             longlong, pointer, pointer, pointer, integer, pointer, longlong, longlong,
+             ctypes.POINTER(_SubmitResult), ctypes.POINTER(_Effects)],
+            integer,
+        ),
     }
     for name, (argtypes, restype) in signatures.items():
         function = getattr(library, name)
@@ -280,6 +382,10 @@ class JointTrajectoryControllerCpp:
 
     def __init__(self, trajectory: JointTrajectory, config: JointTrajectoryConfig | None = None) -> None:
         self.config = config if config is not None else JointTrajectoryConfig()
+        # WHY captured once: the Python law reads these two at the build (`_TrajectoryStreamer.__init__`), so a
+        # config written later changes only what it reads on each call (the submit checks and the blend).
+        self._max_effort_setting = self.config.max_effort_nm
+        self._path_tolerance_setting = self.config.path_tolerance_rad
         self._library = load_library()
         self._handle = self._library.rc_jtc_create()
         if not self._handle:
@@ -295,12 +401,15 @@ class JointTrajectoryControllerCpp:
         self._pending_name = ctypes.c_longlong()
         self._pending_has_at = ctypes.c_int()
         self._pending_at_s = ctypes.c_double()
-        self._tick = self._library.rc_jtc_tick3
+        self._tick = self._library.rc_jtc_tick4
+        self._effects = _Effects()
+        self._effects_address = ctypes.addressof(self._effects)
         self.status: Status = "running"
         self.message = ""
         self.active_input = 0
         self.active_name = ""
-        self._library.rc_jtc_set_blend(self._handle, self.config.blend_s)
+        self._blend = None
+        self._sync_blend()
         self._load(trajectory, replace=False)
         self._submit_tolerances(self._names)  # a per-joint tuple of the wrong length fails here, at build
 
@@ -310,8 +419,8 @@ class JointTrajectoryControllerCpp:
         # Everything that can fail is checked before anything is assigned: a refused input changes nothing.
         sampler = TrajectorySampler(trajectory)
         names = sampler.joint_names
-        max_effort = per_joint(self.config.max_effort_nm, names, "max_effort_nm")
-        tolerance = per_joint(self.config.path_tolerance_rad, names, "path_tolerance_rad")
+        max_effort = per_joint(self._max_effort_setting, names, "max_effort_nm")
+        tolerance = per_joint(self._path_tolerance_setting, names, "path_tolerance_rad")
         if len(names) > self._library.rc_jtc_max_joints():
             limit = self._library.rc_jtc_max_joints()
             raise ValueError(f"{len(names)} joints; the C++ law holds at most {limit}")
@@ -355,14 +464,38 @@ class JointTrajectoryControllerCpp:
 
     def tick(self, state: JointState, dt: float) -> tuple[ServoCommand, dict[str, float]]:
         dt = check_dt(dt)
+        if self.config.blend_s is not self._blend:
+            self._sync_blend()
+        # The state is read here but its failures are raised where the law says the Python's raise: after the
+        # clock, the switch and the sample (the Python law reads it in _command_at).
+        address, read, check_error, positions_error = None, _STATE_CHECK_OK | _STATE_POSITIONS_OK, None, None
         if self._tolerance is not None:
-            measured = np.ascontiguousarray(self._selector.positions(state), dtype=np.float64)
-            address = measured.ctypes.data
+            try:
+                measured = joint_vector(self._selector.positions(state), self._count)
+                address = measured.ctypes.data
+            except Exception as error:
+                positions_error, read = error, _STATE_CHECK_OK
+                try:
+                    self._selector.check(state)
+                except Exception as checked:
+                    check_error, read = checked, 0
         else:
-            self._selector.check(state)
-            address = None
-        code = self._tick(self._handle, address, dt, self._block_address)
+            try:
+                self._selector.check(state)
+            except Exception as error:
+                check_error, read = error, _STATE_POSITIONS_OK
+        block = self._block  # WHY a local: the command is built from the very block the law wrote
+        code = self._tick(self._handle, address, read, dt, self._block_address, self._effects_address)
         if code < 0:
+            self._show_after_raise()
+            if code == _TICK_STATE_CHECK:
+                replay_effects(self._effects)
+                raise check_error  # type: ignore[misc]
+            if code == _TICK_STATE_POSITIONS:
+                replay_effects(self._effects)
+                raise positions_error  # type: ignore[misc]
+            if code == _TICK_FAULT:
+                replay_effects(self._effects)
             raise ValueError(f"dt must be finite and >= 0 s, got {dt!r}")
         if code & 4:  # switched to the pending trajectory
             self._adopt_active()
@@ -370,7 +503,7 @@ class JointTrajectoryControllerCpp:
         if status != self.status or code & 4:
             self.status = status
             self.message = self._message()
-        position, velocity, effort = self._block
+        position, velocity, effort = block
         if code & 8:  # the hold latched at the abort: the very same command object every tick
             if self._hold is None:
                 self._hold = ServoCommand(
@@ -380,17 +513,18 @@ class JointTrajectoryControllerCpp:
                     feedforward_effort=self._rest,
                     max_effort=self._max_effort,
                 )
-            return self._hold, {}
-        return (
-            ServoCommand(
+            command = self._hold
+        else:
+            command = ServoCommand(
                 name=self._names,
                 position=position,
                 velocity=velocity,
                 feedforward_effort=effort,
                 max_effort=self._max_effort,
-            ),
-            {},
-        )
+            )
+        if code & _EFFECTS:
+            replay_effects(self._effects)
+        return command, {}
 
     def replace_input(self, message: JointTrajectory) -> None:
         """Run `message` from now: its t = 0 is the next tick. Accepted in any status. A hard switch, never
@@ -434,8 +568,12 @@ class JointTrajectoryControllerCpp:
         mode, measured_positions, text, deferred = _MEASURED_NONE, None, None, None
         if bad is None and measured is not None and tolerances[2] is not None:
             try:
-                measured_positions = _contiguous(JointSelector(self._names).positions(measured))
+                raw = JointSelector(self._names).positions(measured)
                 mode = _MEASURED_POSITIONS
+                try:
+                    measured_positions = joint_vector(raw, self._count)
+                except Exception as error:  # numpy's own refusal of the subtraction, raised where Python's is
+                    mode, deferred = _MEASURED_RAISES, error
             except (KeyError, AttributeError, TypeError) as error:
                 mode, text = _MEASURED_UNREADABLE, f"{what}: the measured state cannot be read ({error})"
             except Exception as error:  # raised only if the law gets as far as reading it, as Python's
@@ -451,7 +589,8 @@ class JointTrajectoryControllerCpp:
             arrays = _trajectory_arrays(trajectory)
         tolerance_arrays = tuple(_contiguous(t) for t in tolerances)
         result = self._result
-        accepted = self._library.rc_jtc_submit(
+        effects = self._effects
+        accepted = self._library.rc_jtc_submit2(
             self._handle,
             text_ref if bad is not None else 0,
             0 if bad is not None else len(trajectory),
@@ -467,7 +606,13 @@ class JointTrajectoryControllerCpp:
             text_ref,
             detail_ref,
             ctypes.byref(result),
+            ctypes.byref(effects),
         )
+        if effects.count or effects.fault:
+            if effects.fault:
+                self._refs.pop(name_ref, None)
+                self._refs.pop(text_ref, None)
+            replay_effects(effects)
         if result.reason == _DEFERRED_ERROR:
             self._refs.pop(name_ref, None)
             self._refs.pop(text_ref, None)
@@ -498,10 +643,18 @@ class JointTrajectoryControllerCpp:
         """What the controller will command at `at_s` on the active clock, as things stand (a query)."""
         at_s = float(at_s)
         count = self._count
+        if self.config.blend_s is not self._blend:
+            self._sync_blend()
         position, velocity, acceleration = np.empty(count), np.empty(count), np.empty(count)
-        self._library.rc_jtc_predict(
-            self._handle, at_s, position.ctypes.data, velocity.ctypes.data, acceleration.ctypes.data
-        )
+        if self._library.rc_jtc_predict2(
+            self._handle,
+            at_s,
+            position.ctypes.data,
+            velocity.ctypes.data,
+            acceleration.ctypes.data,
+            self._effects_address,
+        ):
+            replay_effects(self._effects)
         return PredictedState(position, velocity, acceleration)
 
     # --- status for the layer above ------------------------------------------------------------------------
@@ -553,6 +706,24 @@ class JointTrajectoryControllerCpp:
     def _submit_tolerances(self, joint_names: tuple[str, ...]) -> tuple[np.ndarray | None, ...]:
         """The submit checks' tolerances, one value per joint (None = that check is off)."""
         return tuple(per_joint(getattr(self.config, name), joint_names, name) for name in SUBMIT_TOLERANCES)
+
+    def _sync_blend(self) -> None:
+        """The blend the next switch begins: the Python law reads `self.config.blend_s` at every switch, so a
+        config written after the build counts from then on."""
+        self._blend = self.config.blend_s
+        self._library.rc_jtc_set_blend(self._handle, self._blend)
+
+    def _show_after_raise(self) -> None:
+        """A tick raised part way: show what the Python law shows at that point (a switch it made, done)."""
+        if self._library.rc_jtc_active_input(self._handle) != self.active_input:
+            self._adopt_active()
+            self.status = _STATUS[self._library.rc_jtc_status(self._handle)]
+            self.message = self._message()
+            return
+        status = _STATUS[self._library.rc_jtc_status(self._handle)]
+        if status != self.status:
+            self.status = status
+            self.message = self._message()
 
     def _adopt_active(self) -> None:
         """The law switched to the pending trajectory: show it."""

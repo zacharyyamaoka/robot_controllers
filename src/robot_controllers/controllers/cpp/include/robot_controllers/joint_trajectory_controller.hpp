@@ -42,7 +42,7 @@ inline const char* status_name(Status status) {
 enum class LoadError : int {
   kNone = 0,
   kEmpty = 1,          // no samples: nothing to follow
-  kNoJoints = 2,
+  kNoJoints = 2,       // no longer returned: a trajectory of zero joints runs (every command is empty), as Python's
   kTooManyJoints = 3,  // more than kMaxJoints
   kMissingArray = 4,   // times or positions null
 };
@@ -57,6 +57,23 @@ enum class Refusal : int {
   kAborted = 5,
   kBadTrajectory = 6,
   kDeferredError = 7,  // the measured state raised while being read: the caller re-raises, nothing changed
+  kFault = 8,          // the Python law would raise here (python_effects says what): nothing changed
+};
+
+// What a tick knows of the measured state the caller could not read in advance (the Python law reads it only
+// after the clock, the switch and the sample, so a tick that cannot read it raises there, not before).
+enum StateRead : int {
+  kStateCheckOk = 1,      // the state names every joint (JointSelector.check)
+  kStatePositionsOk = 2,  // ... and its positions are readable (JointSelector.positions)
+  kStateReadable = 3,
+};
+
+// tick_checked's codes below zero (nothing after the point named was done).
+enum TickError : int {
+  kTickBadDt = -1,          // dt invalid or nothing loaded: nothing changed
+  kTickStateCheck = -3,     // the state could not be checked where the Python law checks it
+  kTickStatePositions = -4, // its positions could not be read where the Python law reads them
+  kTickFault = -5,          // the Python law raises here (python_effects says what)
 };
 
 enum class EventKind : int { kActivated = 0, kReplaced = 1, kRefused = 2, kDone = 3, kAborted = 4 };
@@ -174,14 +191,21 @@ class JointTrajectoryController {
   // One control tick. `measured_positions` (one per joint, the trajectory's order) is read only when a path
   // tolerance is set; it may be null otherwise. Returns false, changing nothing, on an invalid dt.
   bool tick(const double* measured_positions, double dt) {
-    if (!valid_dt(dt) || !loaded_) return false;
+    return tick_checked(measured_positions, dt, kStateReadable) >= 0;
+  }
+
+  // tick() for a caller that reads the measured state in advance and may fail to (`state`: StateRead bits):
+  // returns 0, or a TickError at the very point the Python law raises, with what came before it done.
+  int tick_checked(const double* measured_positions, double dt, int state) {
+    if (!valid_dt(dt) || !loaded_) return kTickBadDt;
     switched_ = false;
     double time = clock_.advance(dt);
-    if (has_pending_) time = switch_if_due(time);
+    if (has_pending_ && !switch_if_due(&time)) return kTickFault;
     const Status before = status_;
-    command_at(time, measured_positions);
+    const int commanded = command_at(time, measured_positions, state);
+    if (commanded < 0) return commanded;  // WHY no report_end: the Python tick raised before reporting
     if (status_ != before) report_end();
-    return true;
+    return 0;
   }
 
   // --- the next trajectory, handed over ahead of time (CONTRACT amendment 8) ---------------------------
@@ -213,6 +237,10 @@ class JointTrajectoryController {
           JointVector expected_position, expected_velocity, expected_effort;
           commanded_at(active_, fade_, 0, at_s, expected_position.data(), expected_velocity.data(),
                        expected_effort.data());
+          if (python_effects.fault != 0) {  // the Python's commanded_at raised: nothing changes
+            result->reason = static_cast<int>(Refusal::kFault);
+            return false;
+          }
           const StartMismatch mismatch =
               start_mismatch(joints_, position.data(), velocity.data(), expected_position.data(),
                              expected_velocity.data(), request.continuity_tol_rad, request.continuity_tol_rad_s);
@@ -365,9 +393,11 @@ class JointTrajectoryController {
  private:
   static LoadError check(const TrajectoryView& trajectory) {
     if (trajectory.samples == 0) return LoadError::kEmpty;
-    if (trajectory.joints == 0) return LoadError::kNoJoints;
+    // WHY no floor of one joint: the Python law runs a trajectory of zero joints (every command is empty).
     if (trajectory.joints > kMaxJoints) return LoadError::kTooManyJoints;
-    if (trajectory.times == nullptr || trajectory.positions == nullptr) return LoadError::kMissingArray;
+    if (trajectory.times == nullptr || (trajectory.positions == nullptr && trajectory.joints > 0)) {
+      return LoadError::kMissingArray;
+    }
     return LoadError::kNone;
   }
 
@@ -401,15 +431,17 @@ class JointTrajectoryController {
     acceleration_commanded_at(sampler, fade, 0, time, acceleration);
   }
 
-  // Switch to the pending trajectory on the tick whose clock crosses its at_s. Returns the time to sample at.
-  double switch_if_due(double time) {
-    double switch_s = time;
+  // Switch to the pending trajectory on the tick whose clock crosses its at_s; `time` becomes the time to sample
+  // at. False, changing nothing, where the Python law raises (the fade it begins sampled at a NaN time).
+  bool switch_if_due(double* time) {
+    double switch_s = *time;
     double late_s = 0.0;
     if (pending_has_at_) {
-      if (!overshoot_s(time, pending_at_s_, &late_s)) return time;
+      if (!overshoot_s(*time, pending_at_s_, &late_s)) return true;
       switch_s = pending_at_s_;
     }
     const FadeChain fade = fade_for_switch(switch_s);
+    if (python_effects.fault != 0) return false;
     has_pending_ = false;
     activate(pending_);
     fade_ = fade;
@@ -420,29 +452,42 @@ class JointTrajectoryController {
     active_name_ = pending_name_;
     switched_ = true;
     emit(EventKind::kActivated, pending_name_, Refusal::kNone, EventDetail::kActivated, -1, 0, late_s);
-    return late_s;
+    *time = late_s;
+    return true;
   }
 
   // Python `_command_at`: the hold, or the trajectory there with its end at rest and a fade mixed in, then
   // the path-tolerance guard on the reference actually commanded.
-  void command_at(double time, const double* measured) {
+  // Returns 0, or the TickError where the Python's _command_at raises (what came before it done, as Python's).
+  int command_at(double time, const double* measured, int state) {
     if (hold_latched_) {
+      if ((state & kStateCheckOk) == 0) return kTickStateCheck;  // Python checks the state, then returns the hold
       for (std::size_t joint = 0; joint < joints_; ++joint) {
         position_[joint] = hold_[joint];
         velocity_[joint] = 0.0;
         effort_[joint] = 0.0;
       }
-      return;
+      return 0;
     }
     active_.sample(time, position_.data(), velocity_.data(), effort_.data());
+    if (python_effects.fault != 0) return kTickFault;
     if (fade_.depth > 0 && time >= fade_.nodes[0].duration_s) fade_.depth = 0;  // faded in
     if (time + kEndToleranceS >= active_.end_time) {
       // WHY at rest: the hold after the end must not carry the last sample's velocity into the board's PD.
       for (std::size_t joint = 0; joint < joints_; ++joint) velocity_[joint] = 0.0;
       if (status_ == Status::kRunning && fade_.depth == 0) status_ = Status::kDone;  // not while it fades
     }
-    if (fade_.depth > 0) fade_mix(fade_, 0, time, position_.data(), velocity_.data(), effort_.data());
-    if (has_tolerance_) guard(measured);
+    if (fade_.depth > 0) {
+      fade_mix(fade_, 0, time, position_.data(), velocity_.data(), effort_.data());
+      if (python_effects.fault != 0) return kTickFault;
+    }
+    if (has_tolerance_) {
+      if ((state & kStatePositionsOk) == 0) return (state & kStateCheckOk) != 0 ? kTickStatePositions : kTickStateCheck;
+      guard(measured);
+    } else if ((state & kStateCheckOk) == 0) {
+      return kTickStateCheck;
+    }
+    return 0;
   }
 
   // Path tolerance: any joint off the path (or a NaN measurement) aborts and latches the hold.
@@ -450,11 +495,15 @@ class JointTrajectoryController {
     JointVector error{};
     std::array<bool, kMaxJoints> off_path{};
     bool any_off = false;
+    unsigned flags = 0;
     for (std::size_t joint = 0; joint < joints_; ++joint) {
-      error[joint] = std::fabs(position_[joint] - measured[joint]);
+      const double difference = position_[joint] - measured[joint];
+      flags |= np_flags(position_[joint], measured[joint], difference);
+      error[joint] = std::fabs(difference);
       off_path[joint] = !(error[joint] <= tolerance_[joint]);  // a NaN measurement counts as off the path
       any_off = any_off || off_path[joint];
     }
+    report_numpy(kNpSubtract, flags);  // np.abs(position - measured)
     if (!any_off) return;
     const int worst = worst_of(joints_, error.data(), off_path.data());
     worst_joint_ = worst;

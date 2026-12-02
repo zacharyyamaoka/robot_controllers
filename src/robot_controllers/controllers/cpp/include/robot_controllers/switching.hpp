@@ -47,6 +47,8 @@ inline void sample_held(const Sampler& sampler, double time, double* position, d
 
 // acceleration_at: the trajectory's accelerations if it has them, else the slope of its velocities (zero for
 // positions alone), zero before its start and from its end on.
+// WHY numpy scalars in the report: here Python reads `times` from the trajectory's numpy array, so `time -
+// times[lower]` and the weight are numpy float64 scalar operations (they warn as "scalar subtract" etc.).
 inline void acceleration_at(const Sampler& sampler, double time, double* out) {
   const std::size_t joints = sampler.joints();
   const std::size_t count = sampler.view.samples;
@@ -60,17 +62,33 @@ inline void acceleration_at(const Sampler& sampler, double time, double* out) {
   const std::ptrdiff_t highest = static_cast<std::ptrdiff_t>(count) - 2;
   const std::size_t lower = static_cast<std::size_t>(std::min(std::max(found, std::ptrdiff_t{0}), highest));
   if (sampler.accelerations != nullptr) {
-    const double weight = (time - times[lower]) / (times[lower + 1] - times[lower]);
+    const double into = time - times[lower];
+    report_numpy(kNpScalarSubtract, np_flags(time, times[lower], into));
+    const double span = times[lower + 1] - times[lower];
+    report_numpy(kNpScalarSubtract, np_flags(times[lower + 1], times[lower], span));
+    const double weight = into / span;
+    report_numpy(kNpScalarDivide, np_div_flags(into, span, weight));
+    const double keep = 1.0 - weight;
+    report_numpy(kNpScalarSubtract, np_flags(1.0, weight, keep));
     const double* low = sampler.accelerations + lower * joints;
-    const double* high = low + joints;
-    for (std::size_t joint = 0; joint < joints; ++joint) out[joint] = (1.0 - weight) * low[joint] + weight * high[joint];
+    np_blend(joints, keep, low, weight, low + joints, out);
     return;
   }
   if (sampler.view.velocities != nullptr) {
     const double span = times[lower + 1] - times[lower];
+    report_numpy(kNpScalarSubtract, np_flags(times[lower + 1], times[lower], span));
     const double* low = sampler.view.velocities + lower * joints;
     const double* high = low + joints;
-    for (std::size_t joint = 0; joint < joints; ++joint) out[joint] = (high[joint] - low[joint]) / span;
+    unsigned difference_flags = 0, quotient_flags = 0;
+    for (std::size_t joint = 0; joint < joints; ++joint) {
+      const double difference = high[joint] - low[joint];
+      const double slope = difference / span;
+      difference_flags |= np_flags(high[joint], low[joint], difference);
+      quotient_flags |= np_div_flags(difference, span, slope);
+      out[joint] = slope;
+    }
+    report_numpy(kNpSubtract, difference_flags);
+    report_numpy(kNpDivide, quotient_flags);
     return;
   }
   for (std::size_t joint = 0; joint < joints; ++joint) out[joint] = 0.0;
@@ -125,11 +143,15 @@ inline StartMismatch start_mismatch(std::size_t joints, const double* position, 
     JointVector error{};
     std::array<bool, kMaxTrajectoryJoints> off{};
     bool any = false;
+    unsigned flags = 0;
     for (std::size_t joint = 0; joint < joints; ++joint) {
-      error[joint] = std::fabs(starts[quantity][joint] - expected[quantity][joint]);
+      const double difference = starts[quantity][joint] - expected[quantity][joint];
+      flags |= np_flags(starts[quantity][joint], expected[quantity][joint], difference);
+      error[joint] = std::fabs(difference);
       off[joint] = !(error[joint] <= tolerance[joint]);
       any = any || off[joint];
     }
+    report_numpy(kNpSubtract, flags);  // np.abs(start - expected): the subtraction may warn, abs never does
     if (!any) continue;
     const int worst = worst_of(joints, error.data(), off.data());
     StartMismatch mismatch;
@@ -187,10 +209,17 @@ inline void fade_old(const FadeChain& chain, int index, double tau, double* posi
   const FadeNode& node = chain.nodes[static_cast<std::size_t>(index)];
   commanded_at(node.sampler, chain, index + 1, node.switch_s + tau, position, velocity, effort);
   if (node.has_shift) {
+    unsigned position_flags = 0, effort_flags = 0;
     for (std::size_t joint = 0; joint < node.sampler.joints(); ++joint) {
-      position[joint] = position[joint] + node.shift_position[joint];
-      effort[joint] = effort[joint] + node.shift_effort[joint];
+      const double shifted = position[joint] + node.shift_position[joint];
+      const double shifted_effort = effort[joint] + node.shift_effort[joint];
+      position_flags |= np_flags(position[joint], node.shift_position[joint], shifted);
+      effort_flags |= np_flags(effort[joint], node.shift_effort[joint], shifted_effort);
+      position[joint] = shifted;
+      effort[joint] = shifted_effort;
     }
+    report_numpy(kNpAdd, position_flags);
+    report_numpy(kNpAdd, effort_flags);
   }
 }
 
@@ -205,12 +234,44 @@ inline void fade_mix(const FadeChain& chain, int index, double tau, double* posi
   smoothstep(tau / node.duration_s, &weight, &slope, &curvature);
   const double keep = 1.0 - weight;
   const double rate = slope / node.duration_s;
+  // numpy's ufunc calls in the Python's order: position (2 multiplies, add), velocity (2 multiplies, add,
+  // subtract, multiply, add), effort (2 multiplies, add).
+  unsigned flags[12] = {};
   for (std::size_t joint = 0; joint < node.sampler.joints(); ++joint) {
     const double new_position = position[joint];
-    position[joint] = keep * old_position[joint] + weight * new_position;
-    velocity[joint] = keep * old_velocity[joint] + weight * velocity[joint] + rate * (new_position - old_position[joint]);
-    effort[joint] = keep * old_effort[joint] + weight * effort[joint];
+    const double new_velocity = velocity[joint];
+    const double new_effort = effort[joint];
+    const double kept_position = keep * old_position[joint];
+    const double weighted_position = weight * new_position;
+    const double mixed_position = kept_position + weighted_position;
+    const double kept_velocity = keep * old_velocity[joint];
+    const double weighted_velocity = weight * new_velocity;
+    const double mixed_velocity = kept_velocity + weighted_velocity;
+    const double gap = new_position - old_position[joint];
+    const double fading = rate * gap;
+    const double total_velocity = mixed_velocity + fading;
+    const double kept_effort = keep * old_effort[joint];
+    const double weighted_effort = weight * new_effort;
+    const double mixed_effort = kept_effort + weighted_effort;
+    flags[0] |= np_flags(keep, old_position[joint], kept_position);
+    flags[1] |= np_flags(weight, new_position, weighted_position);
+    flags[2] |= np_flags(kept_position, weighted_position, mixed_position);
+    flags[3] |= np_flags(keep, old_velocity[joint], kept_velocity);
+    flags[4] |= np_flags(weight, new_velocity, weighted_velocity);
+    flags[5] |= np_flags(kept_velocity, weighted_velocity, mixed_velocity);
+    flags[6] |= np_flags(new_position, old_position[joint], gap);
+    flags[7] |= np_flags(rate, gap, fading);
+    flags[8] |= np_flags(mixed_velocity, fading, total_velocity);
+    flags[9] |= np_flags(keep, old_effort[joint], kept_effort);
+    flags[10] |= np_flags(weight, new_effort, weighted_effort);
+    flags[11] |= np_flags(kept_effort, weighted_effort, mixed_effort);
+    position[joint] = mixed_position;
+    velocity[joint] = total_velocity;
+    effort[joint] = mixed_effort;
   }
+  static constexpr unsigned kOps[12] = {kNpMultiply, kNpMultiply, kNpAdd, kNpMultiply, kNpMultiply, kNpAdd,
+                                        kNpSubtract, kNpMultiply, kNpAdd, kNpMultiply, kNpMultiply, kNpAdd};
+  for (int call = 0; call < 12; ++call) report_numpy(kOps[call], flags[call]);
 }
 
 // Fade.still_running_at: the fade at `index` as seen from `time` after its switch on, without the fades
@@ -263,10 +324,15 @@ inline FadeChain fade_from(const Sampler& sampler, const FadeChain& fade, double
   JointVector position, velocity, effort, kept_position, kept_velocity, kept_effort;
   commanded_at(sampler, running, 0, switch_s, position.data(), velocity.data(), effort.data());
   fade_old(result, 0, 0.0, kept_position.data(), kept_velocity.data(), kept_effort.data());
+  unsigned position_flags = 0, effort_flags = 0;
   for (std::size_t joint = 0; joint < sampler.joints(); ++joint) {
     kept.shift_position[joint] = position[joint] - kept_position[joint];
     kept.shift_effort[joint] = effort[joint] - kept_effort[joint];
+    position_flags |= np_flags(position[joint], kept_position[joint], kept.shift_position[joint]);
+    effort_flags |= np_flags(effort[joint], kept_effort[joint], kept.shift_effort[joint]);
   }
+  report_numpy(kNpSubtract, position_flags);
+  report_numpy(kNpSubtract, effort_flags);
   kept.has_shift = true;
   return result;
 }
@@ -295,11 +361,47 @@ inline void acceleration_commanded_at(const Sampler& sampler, const FadeChain& c
   const double keep = 1.0 - weight;
   // WHY `2.0 * (slope / d)` first: Python multiplies left to right, the two scalars before the array.
   const double rate = 2.0 * (slope / node.duration_s);
-  const double bend = curvature / python_float_pow(node.duration_s, 2.0);
+  // Python evaluates ((keep a_old + w a) + rate (v - v_old)) + bend (q - q_old) left to right; the bend's float
+  // power comes after the first three terms' numpy calls (which warned by then).
+  JointVector partial;
+  unsigned flags[9] = {};
   for (std::size_t joint = 0; joint < sampler.joints(); ++joint) {
-    out[joint] = keep * old_acceleration[joint] + weight * out[joint] + rate * (velocity[joint] - old_velocity[joint]) +
-                 bend * (position[joint] - old_position[joint]);
+    const double kept = keep * old_acceleration[joint];
+    const double weighted = weight * out[joint];
+    const double mixed = kept + weighted;
+    const double difference = velocity[joint] - old_velocity[joint];
+    const double term = rate * difference;
+    partial[joint] = mixed + term;
+    flags[0] |= np_flags(keep, old_acceleration[joint], kept);
+    flags[1] |= np_flags(weight, out[joint], weighted);
+    flags[2] |= np_flags(kept, weighted, mixed);
+    flags[3] |= np_flags(velocity[joint], old_velocity[joint], difference);
+    flags[4] |= np_flags(rate, difference, term);
+    flags[5] |= np_flags(mixed, term, partial[joint]);
   }
+  static constexpr unsigned kFirst[6] = {kNpMultiply, kNpMultiply, kNpAdd, kNpSubtract, kNpMultiply, kNpAdd};
+  for (int call = 0; call < 6; ++call) report_numpy(kFirst[call], flags[call]);
+  const double square = python_float_pow(node.duration_s, 2.0);
+  // WHY these faults: Python's float power raises OverflowError past the largest double, and its float division
+  // raises ZeroDivisionError on a square that underflowed to 0 (IEEE would answer inf or NaN).
+  if (std::isinf(square) && std::isfinite(node.duration_s)) {
+    report_fault(Fault::kOverflow, node.duration_s);
+  } else if (square == 0.0) {
+    report_fault(Fault::kZeroDivision, node.duration_s);
+  }
+  const double bend = curvature / square;
+  for (std::size_t joint = 0; joint < sampler.joints(); ++joint) {
+    const double gap = position[joint] - old_position[joint];
+    const double term = bend * gap;
+    const double total = partial[joint] + term;
+    flags[6] |= np_flags(position[joint], old_position[joint], gap);
+    flags[7] |= np_flags(bend, gap, term);
+    flags[8] |= np_flags(partial[joint], term, total);
+    out[joint] = total;
+  }
+  report_numpy(kNpSubtract, flags[6]);
+  report_numpy(kNpMultiply, flags[7]);
+  report_numpy(kNpAdd, flags[8]);
 }
 
 }  // namespace robot_controllers

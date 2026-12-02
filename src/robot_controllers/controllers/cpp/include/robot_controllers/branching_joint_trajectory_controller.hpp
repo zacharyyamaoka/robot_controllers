@@ -1,5 +1,5 @@
 // robot_controllers: the branching joint trajectory controller law in C++17, header-only (pick loop v1, contract
-// C1; CONTRACT amendment 10).
+// C1; CONTRACT amendments 10 and 11).
 //
 // The same black box as controllers/branching_jtc.py:BranchingJointTrajectoryController, a second
 // implementation: the JTC law (a clock that adds each tick's dt, the first tick after a load sampling t = 0, the
@@ -7,18 +7,26 @@
 // trajectory's own clock: splices (switch to a new trajectory when the clock crosses at_s), branches (at a
 // decision point a guard decides whether to switch) and triggers (an event when the clock crosses at_s). A tick
 // that crosses several fires them in time order (triggers, then branches, then the splice at one instant) and
-// carries its overshoot into every switch. tests/test_cpp_parity_branching.py holds it to the Python law bit for
-// bit, after every call.
+// carries its overshoot into every switch. tests/test_cpp_parity_branching.py and the fuzz files hold it to the
+// Python law bit for bit, after every call.
 //
 // What is the caller's: words and Python objects. The plan (triggers, branches and their nested plans) arrives
 // as data through the staging calls and is checked and adopted by load / splice / arm; every name, trigger and
 // branch is an integer reference the caller spells, and joint-name tuples are integer ids the caller interns. A
-// guard is a callback the law asks with the branch's reference (`GuardFn`), so the caller runs the guard object
-// with the tick's own state and signals, in the order and as often as the Python law asks it.
+// guard is a callback the law asks with the branch's reference (`GuardFn`), and a trigger's payload is built by
+// a callback as it fires (`TriggerFn`), so the caller runs Python objects in the order and as often as the
+// Python law does. What the caller could not read of a plan member (an attribute that raised) is staged as a
+// deferred error and raised where the Python law first reads it.
+//
+// Re-entrancy (a guard that calls load, splice, arm_branch or disarm on its own controller): as the Python law,
+// the decision in progress goes on with the segment it began on (`slots_`: the one being decided and the one a
+// load started meanwhile), no plan is freed while a tick runs (collection waits for its end), and a load inside
+// a tick pauses it before the command so the caller can read the state for the joints now loaded.
 //
 // WHY header-only and allocation-free in tick(): the same contract as joint_trajectory_controller.hpp. Plans are
-// allocated when they are staged (load, splice, arm_branch, never in a tick), the pending-branch lists are
-// reserved to the largest list a tick can switch to, and events go to fixed rings sized at construction.
+// allocated when they are staged (load, splice, arm_branch, never by the tick's own code), the pending-branch
+// lists are reserved to the largest list a tick can switch to, and the event queues are reserved, at every
+// load, splice, arm and drain, for every event the plans held can still fire.
 #pragma once
 
 #include <algorithm>
@@ -40,6 +48,10 @@ namespace robot_controllers {
 // stops there, as the Python law's does, and the caller re-raises).
 using GuardFn = int (*)(void* context, long long branch);
 
+// Asks the caller for the payload of the trigger referenced `trigger` as it fires `late_s` late (Python:
+// `{**trigger.payload, "late_s": late_s}`): writes the reference the event carries; < 0 it raised.
+using TriggerFn = int (*)(void* context, long long trigger, double late_s, long long* payload);
+
 enum class BranchingEventKind : int {
   kTrigger = 0,
   kBranchTaken = 1,
@@ -49,10 +61,10 @@ enum class BranchingEventKind : int {
   kDone = 5,
 };
 
-// Why a load, splice or arm_branch was refused (nothing changed); kNone = accepted.
+// Why a load, splice or arm_branch was refused (nothing changed, except for kBadTriggers); kNone = accepted.
 enum class PlanError : int {
   kNone = 0,
-  kBadTrajectory = 1,  // the caller could not sample a trajectory: `bad_ref` names why (it re-raises it)
+  kBadTrajectory = 1,  // a deferred error of the caller's (`bad_ref`): it re-raises it
   kOtherJoints = 2,    // a start on other joints than the state it joins
   kOffStart = 3,       // a start off the state it joins beyond the continuity tolerance
   kIdle = 4,           // no trajectory loaded
@@ -62,6 +74,18 @@ enum class PlanError : int {
   kSettings = 8,       // the caller's per-joint settings do not fit the trajectory (it re-raises why)
   kNotPending = 9,     // arm_branch at a decision point already passed
   kBadPlan = 10,       // a staging index out of range (a caller bug)
+  kBadTriggers = 11,   // load: a trigger's at_s could not be read (`bad_ref`); as Python's, the trajectory was
+                       // loaded and the input counted before the segment was made, and nothing else changed
+  kFault = 12,         // the Python law raises here (python_effects says what): nothing changed
+};
+
+// A staged branch whose plan member could not be read: the caller's error, raised at the point of the Python
+// law's _check_branches that reads it.
+enum BranchError : int {
+  kBranchFine = 0,
+  kBranchBadAt = 1,      // its at_s (read first, to sample its owner)
+  kBranchBadName = 2,    // its name (read once its trajectory is sampled, for the start check's words)
+  kBranchBadNested = 3,  // its nested branches (read once its start is checked)
 };
 
 struct BranchingEvent {
@@ -73,7 +97,7 @@ struct BranchingEvent {
   int pad = 0;
   long long name = 0;     // the caller's reference for the event's name
   long long segment = 0;  // the active segment's name after the event
-  long long aux = 0;      // trigger: its reference (payload); declined: the taken branch's name; taken: dropped splice
+  long long aux = 0;      // trigger: its payload; declined: the taken branch's name; taken: dropped splice
   long long list_begin = 0;
   double time_s = 0.0;
   double clock_s = 0.0;
@@ -88,7 +112,7 @@ struct PlanCheck {
   int quantity = 0;  // Quantity of a kOffStart
   int joint = -1;
   int pad = 0;
-  long long branch = 0;  // the caller's reference for the branch at fault; 0 = the trajectory itself
+  long long branch = 0;  // the name reference of the branch at fault; 0 = the trajectory itself
   long long bad_ref = 0;
   long long names = 0;           // kOtherJoints: the candidate's joint names id
   long long expected_names = 0;  // ... and the one it had to join
@@ -127,6 +151,8 @@ struct BranchDef {
   long long name = 0;  // its name
   PlanNode* then = nullptr;   // its trajectory and plan
   PlanNode* owner = nullptr;  // the node holding this definition
+  int error = kBranchFine;    // BranchError
+  long long error_ref = 0;
 };
 
 // A trajectory with its plan: triggers and branches on its own clock (Python: a load's or a splice's arguments,
@@ -137,6 +163,7 @@ struct PlanNode {
   bool holder = false;
   long long bad_ref = 0;
   long long names = 0;
+  long long bad_triggers = 0;        // a trigger whose at_s could not be read: raised when a segment starts here
   std::vector<TriggerDef> triggers;  // sorted by at_s, stable (as _Segment sorts them)
   std::vector<BranchDef> branches;   // in the order given: the order the start checks run
   std::vector<const BranchDef*> sorted_branches;  // stable by at_s: a segment's pending order
@@ -144,22 +171,49 @@ struct PlanNode {
   mutable bool marked = false;
 };
 
+// The active segment (Python `_Segment`): its plan and the events still pending on its clock.
+struct Segment {
+  long long name = 0;
+  const PlanNode* node = nullptr;          // its triggers
+  std::size_t trigger_cursor = 0;          // the first trigger not fired yet
+  std::vector<const BranchDef*> branches;  // its pending branches, in at_s order
+  double clock = 0.0;
+  bool fresh = true;
+  double processed_to = 0.0;
+  bool done = false;
+};
+
 class BranchingJointTrajectoryController {
  public:
   static constexpr std::size_t kMaxJoints = kMaxTrajectoryJoints;
-  static constexpr std::size_t kEventCapacity = 8192;
-  static constexpr std::size_t kListCapacity = std::size_t{1} << 16;
   // tick() return: the status (0 running, 1 done, 2 aborted) | these, or a negative code.
   static constexpr int kSwitched = 4;  // a segment started this tick
   static constexpr int kHold = 8;      // the command is the latched hold
   static constexpr int kIdle = 16;     // nothing loaded: only time_s moved
-  static constexpr int kBacklog = 32;  // the event rings are over half full: the caller should drain
+  static constexpr int kBacklog = 32;  // events are waiting to be drained
   static constexpr int kBadDt = -1;
-  static constexpr int kGuardRaised = -2;
+  static constexpr int kGuardRaised = -2;       // a guard or a trigger's payload raised (the caller re-raises)
+  static constexpr int kStateCheck = -3;        // the state could not be checked where the Python law checks it
+  static constexpr int kStatePositions = -4;    // its positions could not be read where the Python law reads them
+  static constexpr int kFaultRaised = -5;       // the Python law raises here (python_effects says what)
+  static constexpr int kNeedState = -6;         // a load inside the tick: read the state again, then tick_finish
+  static constexpr int kReentrantTick = -7;     // tick() called from inside its own tick (a guard): refused
+  static constexpr int kPlanRaised = -8;        // a segment started on a plan member that raised (raised_ref())
 
   explicit BranchingJointTrajectoryController(double continuity_tol_rad = 2e-3, double continuity_tol_rad_s = 2e-2)
-      : tol_rad_(continuity_tol_rad), tol_rad_s_(continuity_tol_rad_s), events_(kEventCapacity),
-        lists_(kListCapacity) {}
+      : tol_rad_(continuity_tol_rad), tol_rad_s_(continuity_tol_rad_s) {
+    events_.reserve(1024);
+    lists_.reserve(4096);
+  }
+
+  // The continuity tolerances the next check uses (Python reads its attributes at every check).
+  void set_tolerances(double continuity_tol_rad, double continuity_tol_rad_s) {
+    tol_rad_ = continuity_tol_rad;
+    tol_rad_s_ = continuity_tol_rad_s;
+  }
+
+  void set_time_s(double time_s) { time_s_ = time_s; }
+  void set_active_input(int active_input) { active_input_ = active_input; }
 
   // --- staging a plan (never in a tick) -------------------------------------------------------------------
 
@@ -193,10 +247,25 @@ class BranchingJointTrajectoryController {
     return true;
   }
 
+  // The node's triggers could not all be read: `error_ref` is raised when a segment starts on it.
+  bool stage_bad_triggers(int node, long long error_ref) {
+    if (!staged(node)) return false;
+    staged_[static_cast<std::size_t>(node)]->bad_triggers = error_ref;
+    return true;
+  }
+
   bool stage_branch(int node, double at_s, long long ref, long long name, int then) {
-    if (!staged(node) || !staged(then) || then == node) return false;
+    return stage_branch_checked(node, at_s, ref, name, then, kBranchFine, 0);
+  }
+
+  // A branch with a plan member that raised (`error`, a BranchError; `then` may be -1 for kBranchBadAt).
+  bool stage_branch_checked(int node, double at_s, long long ref, long long name, int then, int error,
+                            long long error_ref) {
+    const bool needs_then = error != kBranchBadAt;
+    if (!staged(node) || (needs_then && (!staged(then) || then == node))) return false;
     PlanNode* owner = staged_[static_cast<std::size_t>(node)].get();
-    owner->branches.push_back(BranchDef{at_s, ref, name, staged_[static_cast<std::size_t>(then)].get(), owner});
+    PlanNode* target = needs_then ? staged_[static_cast<std::size_t>(then)].get() : nullptr;
+    owner->branches.push_back(BranchDef{at_s, ref, name, target, owner, error, error_ref});
     return true;
   }
 
@@ -212,9 +281,8 @@ class BranchingJointTrajectoryController {
     if (!staged(root)) return refuse(PlanError::kBadPlan, check);
     finish_staging();
     const PlanNode& node = *staged_[static_cast<std::size_t>(root)];
-    if (node.bad || node.holder || node.sampler.joints() == 0 || node.sampler.joints() > kMaxJoints) {
-      return refuse(PlanError::kBadPlan, check);
-    }
+    // WHY no floor of one joint: the Python law runs a trajectory of zero joints (every command is empty).
+    if (node.bad || node.holder || node.sampler.joints() > kMaxJoints) return refuse(PlanError::kBadPlan, check);
     if (!check_branches(node.sampler, node.names, node, check)) return refuse(static_cast<PlanError>(check->error), check);
     if (settings_error) return refuse(PlanError::kSettings, check);
     joints_ = node.sampler.joints();
@@ -227,33 +295,57 @@ class BranchingJointTrajectoryController {
     }
     active_names_ = node.names;
     adopt();
-    start_segment(node, name, 0.0, true);
+    ++loads_;
+    if (!start_segment(node, name, 0.0, true)) {
+      check->error = static_cast<int>(PlanError::kBadTriggers);
+      check->bad_ref = node.bad_triggers;
+      after_input();
+      return PlanError::kBadTriggers;
+    }
     has_splice_ = false;
     emit(BranchingEventKind::kLoad, name, 0.0);
-    collect();
+    after_input();
     return PlanError::kNone;
+  }
+
+  // The checks a splice makes before its trajectory is read, in the Python law's order (idle, aborted, an at_s
+  // that is not a float, in the past): the caller runs them before it reads the plan, as the Python does.
+  PlanError splice_check(bool bad_time, double at_s, PlanCheck* check) const {
+    *check = PlanCheck{};
+    check->clock_s = active().clock;
+    PlanError error = PlanError::kNone;
+    if (!loaded_) {
+      error = PlanError::kIdle;
+    } else if (status_ == Status::kAborted) {
+      error = PlanError::kAborted;
+    } else if (bad_time) {
+      error = PlanError::kBadTime;
+    } else if (!std::isfinite(at_s) || at_s < active().clock) {
+      error = PlanError::kPast;
+    }
+    check->error = static_cast<int>(error);
+    return error;
   }
 
   // Switch to the staged node `root` when the active clock crosses `at_s` (its t = 0 maps there); replaces a
   // pending splice. Refused, changing nothing, in the Python law's order of checks.
   PlanError splice(int root, bool bad_time, double at_s, long long name, PlanCheck* check) {
-    *check = PlanCheck{};
-    if (!staged(root)) return refuse(PlanError::kBadPlan, check);
+    if (!staged(root)) {
+      *check = PlanCheck{};
+      return refuse(PlanError::kBadPlan, check);
+    }
     finish_staging();
-    check->clock_s = clock_;
-    if (!loaded_) return refuse(PlanError::kIdle, check);
-    if (status_ == Status::kAborted) return refuse(PlanError::kAborted, check);
-    if (bad_time) return refuse(PlanError::kBadTime, check);
-    if (!std::isfinite(at_s) || at_s < clock_) return refuse(PlanError::kPast, check);
+    const PlanError early = splice_check(bad_time, at_s, check);
+    if (early != PlanError::kNone) return refuse(early, check);
     const PlanNode& node = *staged_[static_cast<std::size_t>(root)];
     if (node.holder) return refuse(PlanError::kBadPlan, check);
     if (node.bad) {
-      check->error = static_cast<int>(PlanError::kBadTrajectory);
       check->bad_ref = node.bad_ref;
       return refuse(PlanError::kBadTrajectory, check);
     }
     JointVector position, velocity, effort;
     sample_held(active_, active_.start_time + at_s, position.data(), velocity.data(), effort.data());
+    if (python_effects.fault != 0) return refuse(PlanError::kFault, check);
     if (!check_starts_at(node, active_names_, position.data(), velocity.data(), check) ||
         !check_branches(node.sampler, node.names, node, check)) {
       return refuse(static_cast<PlanError>(check->error), check);
@@ -269,8 +361,22 @@ class BranchingJointTrajectoryController {
     splice_at_ = at_s;
     splice_name_ = name;
     splice_replaced_ = std::move(replaced);
-    collect();
+    after_input();
     return PlanError::kNone;
+  }
+
+  // arm_branch's checks before the branch is read beyond its at_s (idle, a decision point already passed).
+  PlanError arm_check(double at_s, PlanCheck* check) const {
+    *check = PlanCheck{};
+    check->clock_s = active().clock;
+    PlanError error = PlanError::kNone;
+    if (!loaded_) {
+      error = PlanError::kIdle;
+    } else if (!pending(at_s)) {
+      error = PlanError::kNotPending;
+    }
+    check->error = static_cast<int>(error);
+    return error;
   }
 
   // Attach the one branch of the staged holder `holder` to the active segment.
@@ -278,45 +384,47 @@ class BranchingJointTrajectoryController {
     *check = PlanCheck{};
     if (!staged(holder)) return refuse(PlanError::kBadPlan, check);
     finish_staging();
-    check->clock_s = clock_;
+    check->clock_s = active().clock;
     const PlanNode& node = *staged_[static_cast<std::size_t>(holder)];
     if (!node.holder || node.branches.size() != 1) return refuse(PlanError::kBadPlan, check);
     if (!loaded_) return refuse(PlanError::kIdle, check);
     const BranchDef& branch = node.branches.front();
-    const bool pending = fresh_ ? branch.at_s >= processed_to_ : branch.at_s > processed_to_;
-    if (!pending) return refuse(PlanError::kNotPending, check);
+    if (branch.error != kBranchBadAt && !pending(branch.at_s)) return refuse(PlanError::kNotPending, check);
     if (!check_branches(active_, active_names_, node, check)) return refuse(static_cast<PlanError>(check->error), check);
     adopt();
-    reserve_lists(branches_.size() + 1);
+    Segment& segment = active();
+    segment.branches.reserve(segment.branches.size() + 1);
     // WHY at the upper bound: the Python law appends and stable-sorts by at_s, which puts it after every pending
     // branch at the same instant (arm order decides the first true guard).
-    const auto at = std::upper_bound(branches_.begin(), branches_.end(), branch.at_s,
+    const auto at = std::upper_bound(segment.branches.begin(), segment.branches.end(), branch.at_s,
                                      [](double at_s, const BranchDef* pending_branch) { return at_s < pending_branch->at_s; });
-    branches_.insert(at, &branch);
-    collect();
+    segment.branches.insert(at, &branch);
+    after_input();
     return PlanError::kNone;
   }
 
   // The active segment's pending branches' names, in their order (the caller decides which `disarm` drops).
   std::size_t branch_names(long long* out, std::size_t capacity) const {
+    if (!loaded_) return 0;
     std::size_t count = 0;
-    for (const BranchDef* branch : branches_) {
+    for (const BranchDef* branch : active().branches) {
       if (count < capacity) out[count] = branch->name;
       ++count;
     }
-    return loaded_ ? count : 0;
+    return count;
   }
 
   // Remove the pending branches whose `drop` flag is set; false when there was none.
   bool disarm(const unsigned char* drop, std::size_t count) {
     if (!loaded_) return false;
-    const std::size_t before = branches_.size();
+    std::vector<const BranchDef*>& branches = active().branches;
+    const std::size_t before = branches.size();
     std::size_t kept = 0;
     for (std::size_t index = 0; index < before; ++index) {
       if (index < count && drop[index]) continue;
-      branches_[kept++] = branches_[index];
+      branches[kept++] = branches[index];
     }
-    branches_.resize(kept);
+    branches.resize(kept);
     return kept < before;
   }
 
@@ -341,54 +449,89 @@ class BranchingJointTrajectoryController {
   // One control tick. `measured_positions` (one per joint, the trajectory's order) is read only when a path
   // tolerance is set. `guard` is asked for each branch decided this tick (null: every guard is false).
   int tick(const double* measured_positions, double dt, GuardFn guard, void* context) {
+    return tick(measured_positions, kStateReadable, dt, guard, nullptr, context);
+  }
+
+  // The tick for a caller that reads the state in advance and may fail to (`state`: StateRead bits) and builds
+  // trigger payloads as they fire (`trigger`, may be null: the event carries the trigger's own reference).
+  int tick(const double* measured_positions, int state, double dt, GuardFn guard, TriggerFn trigger, void* context) {
+    if (in_tick_) return kReentrantTick;
     if (!valid_dt(dt)) return kBadDt;
     switched_ = false;
+    paused_ = false;
     time_s_ += dt;
     if (!loaded_) return kIdle | backlog_flag();
+    in_tick_ = true;
+    const unsigned long long loads_before = loads_;
     bool inclusive;
-    if (fresh_) {
-      fresh_ = false;  // the first tick after a load samples t = 0 (TrajectoryClock)
+    Segment& segment = active();
+    if (segment.fresh) {
+      segment.fresh = false;  // the first tick after a load samples t = 0 (TrajectoryClock)
       inclusive = true;
     } else {
-      clock_ += dt;
+      segment.clock += dt;
       inclusive = false;
     }
     if (status_ != Status::kAborted) {
-      if (!process_events(inclusive, guard, context)) return kGuardRaised;
+      const int processed = process_events(inclusive, guard, trigger, context);
+      if (processed < 0) return end_tick(processed);
     }
-    command_at(active_.start_time + clock_, measured_positions);
-    if (status_ == Status::kDone && !segment_done_) {
-      segment_done_ = true;
-      emit(BranchingEventKind::kDone, segment_name_, clock_);
+    if (loads_ != loads_before) {
+      // WHY a pause: a guard loaded another trajectory, perhaps on other joints, and the Python law reads the
+      // state for the joints loaded now; the caller reads it again and calls tick_finish.
+      paused_ = true;
+      return end_tick(kNeedState);
     }
-    return code();
+    return end_tick(finish(measured_positions, state));
   }
 
+  // The rest of a tick that returned kNeedState: the command at the active segment's clock, and its done event.
+  int tick_finish(const double* measured_positions, int state) {
+    if (!paused_ || in_tick_) return kBadDt;
+    paused_ = false;
+    in_tick_ = true;
+    return end_tick(finish(measured_positions, state));
+  }
+
+  // The caller's reference of the plan member a kPlanRaised tick raised on.
+  long long raised_ref() const { return raised_ref_; }
+
   // --- events and references ----------------------------------------------------------------------------------
+
+  // How many events wait, and how many list entries (names) they carry: what drain_events needs room for.
+  void backlog(std::size_t* events, std::size_t* entries) const {
+    *events = events_.size() - event_head_;
+    *entries = event_head_ < events_.size() ? lists_.size() - static_cast<std::size_t>(events_[event_head_].list_begin) : 0;
+  }
 
   // Moves up to `capacity` events (oldest first) into `out` and their list entries into `out_list` (room for
   // `list_capacity`); each moved event's list_begin becomes its offset in `out_list`. Returns how many moved.
   std::size_t drain_events(BranchingEvent* out, std::size_t capacity, long long* out_list, std::size_t list_capacity) {
     std::size_t moved = 0;
     std::size_t listed = 0;
-    while (moved < capacity && event_count_ > 0) {
+    while (moved < capacity && event_head_ < events_.size()) {
       const BranchingEvent& event = events_[event_head_];
       const std::size_t entries = static_cast<std::size_t>(event.dropped_triggers + event.dropped_branches + event.replaced);
       if (listed + entries > list_capacity) break;
       BranchingEvent copy = event;
       for (std::size_t entry = 0; entry < entries; ++entry) {
-        out_list[listed + entry] = lists_[(static_cast<std::uint64_t>(event.list_begin) + entry) % kListCapacity];
+        out_list[listed + entry] = lists_[static_cast<std::size_t>(event.list_begin) + entry];
       }
       copy.list_begin = static_cast<long long>(listed);
       listed += entries;
       out[moved++] = copy;
-      event_head_ = (event_head_ + 1) % kEventCapacity;
-      --event_count_;
+      ++event_head_;
+    }
+    if (event_head_ == events_.size() && !in_tick_) {
+      // Everything drained: the queues start over (their capacity stays reserved).
+      events_.clear();
+      lists_.clear();
+      event_head_ = 0;
     }
     return moved;
   }
 
-  std::size_t event_count() const { return event_count_; }
+  std::size_t event_count() const { return events_.size() - event_head_; }
 
   // Every caller reference still held (names, triggers, branches, events), so the caller can forget the
   // others. Writes at most `capacity`; returns how many there are.
@@ -398,36 +541,26 @@ class BranchingJointTrajectoryController {
       if (count < capacity) out[count] = ref;
       ++count;
     };
-    add(segment_name_);
+    add(raised_ref_);
+    for (const Segment& segment : slots_) add(segment.name);
     if (has_splice_) {
       add(splice_name_);
       for (long long ref : splice_replaced_) add(ref);
     }
-    for (const auto& node : pool_) {
-      add(node->bad_ref);
-      for (const TriggerDef& trigger : node->triggers) {
-        add(trigger.ref);
-        add(trigger.name);
-      }
-      for (const BranchDef& branch : node->branches) {
-        add(branch.ref);
-        add(branch.name);
-      }
-    }
-    for (std::size_t index = 0; index < event_count_; ++index) {
-      const BranchingEvent& event = events_[(event_head_ + index) % kEventCapacity];
+    for (const auto& node : pool_) add_node_refs(*node, add);
+    for (const auto& node : staged_) add_node_refs(*node, add);
+    for (std::size_t index = event_head_; index < events_.size(); ++index) {
+      const BranchingEvent& event = events_[index];
       add(event.name);
       add(event.segment);
       add(event.aux);
       const int entries = event.dropped_triggers + event.dropped_branches + event.replaced;
-      for (int entry = 0; entry < entries; ++entry) {
-        add(lists_[(static_cast<std::uint64_t>(event.list_begin) + static_cast<std::uint64_t>(entry)) % kListCapacity]);
-      }
+      for (int entry = 0; entry < entries; ++entry) add(lists_[static_cast<std::size_t>(event.list_begin) + static_cast<std::size_t>(entry)]);
     }
     return count;
   }
 
-  // The tags of every trajectory still read: the active one and every adopted plan's.
+  // The tags of every trajectory still read: the active one and every adopted or staged plan's.
   std::size_t live_tags(long long* out, std::size_t capacity) const {
     std::size_t count = 0;
     auto add = [&](long long tag) {
@@ -438,22 +571,27 @@ class BranchingJointTrajectoryController {
     for (const auto& node : pool_) {
       if (!node->bad && !node->holder) add(node->sampler.tag);
     }
+    for (const auto& node : staged_) {
+      if (!node->bad && !node->holder) add(node->sampler.tag);
+    }
     return count;
   }
 
   void report(BranchingReport* out) const {
+    const Segment& segment = active();
     BranchingReport report;
     report.loaded = loaded_ ? 1 : 0;
     report.status = static_cast<int>(status_);
     report.active_input = active_input_;
     report.hold = hold_latched_ ? 1 : 0;
     report.has_splice = has_splice_ ? 1 : 0;
-    report.active = loaded_ ? segment_name_ : 0;
+    report.active = loaded_ ? segment.name : 0;
     report.pending_splice = has_splice_ ? splice_name_ : 0;
-    report.pending_triggers = loaded_ ? static_cast<long long>(segment_node_->triggers.size() - trigger_cursor_) : 0;
-    report.pending_branches = loaded_ ? static_cast<long long>(branches_.size()) : 0;
+    report.pending_triggers =
+        loaded_ ? static_cast<long long>(segment.node->triggers.size() - segment.trigger_cursor) : 0;
+    report.pending_branches = loaded_ ? static_cast<long long>(segment.branches.size()) : 0;
     report.time_s = time_s_;
-    report.clock_s = loaded_ ? clock_ : 0.0;
+    report.clock_s = loaded_ ? segment.clock : 0.0;
     report.end_time = active_.end_time;
     *out = report;
   }
@@ -468,16 +606,41 @@ class BranchingJointTrajectoryController {
   Status status() const { return status_; }
   std::size_t joints() const { return joints_; }
   double time_s() const { return time_s_; }
-  double clock_s() const { return loaded_ ? clock_ : 0.0; }
+  double clock_s() const { return loaded_ ? active().clock : 0.0; }
   double end_time() const { return active_.end_time; }
   int active_input() const { return active_input_; }
   long long active_tag() const { return active_.tag; }
-  long long active_name() const { return loaded_ ? segment_name_ : 0; }
+  long long active_name() const { return loaded_ ? active().name : 0; }
   int worst_joint() const { return worst_joint_; }
   double worst_error() const { return worst_error_; }
+  bool switched() const { return switched_; }
+  bool hold_latched() const { return hold_latched_; }
 
  private:
+  Segment& active() { return slots_[active_slot_]; }
+  const Segment& active() const { return slots_[active_slot_]; }
+
   bool staged(int index) const { return index >= 0 && static_cast<std::size_t>(index) < staged_.size(); }
+
+  bool pending(double at_s) const {
+    const Segment& segment = active();
+    return segment.fresh ? at_s >= segment.processed_to : at_s > segment.processed_to;
+  }
+
+  template <typename Add>
+  static void add_node_refs(const PlanNode& node, Add& add) {
+    add(node.bad_ref);
+    add(node.bad_triggers);
+    for (const TriggerDef& trigger : node.triggers) {
+      add(trigger.ref);
+      add(trigger.name);
+    }
+    for (const BranchDef& branch : node.branches) {
+      add(branch.ref);
+      add(branch.name);
+      add(branch.error_ref);
+    }
+  }
 
   void finish_staging() {
     for (auto& node : staged_) {
@@ -504,31 +667,84 @@ class BranchingJointTrajectoryController {
     staged_.clear();
   }
 
+  // After an accepted input: forget the plans nothing refers to and reserve for every tick to come, unless a tick
+  // is running (a guard's call): then at the tick's end, so nothing the tick holds is freed under it.
+  void after_input() {
+    if (in_tick_) {
+      collect_pending_ = true;
+      reserve_events();  // the call itself may allocate; the tick's own code then does not
+      return;
+    }
+    collect();
+  }
+
+  int end_tick(int code) {
+    in_tick_ = false;
+    for (Segment& segment : slots_) {
+      if (&segment != &active()) segment.node = nullptr;  // the segment a guard's load left behind: done with
+    }
+    if (collect_pending_) {
+      collect_pending_ = false;
+      collect();
+    }
+    if (code < 0) return code;
+    return code | backlog_flag();
+  }
+
   // Forget the plans nothing refers to any more, and reserve the pending-branch lists for the largest list a
-  // tick can switch to, so no tick allocates.
+  // tick can switch to and the event queues for every event the plans held can fire, so no tick allocates.
   void collect() {
     for (const auto& node : pool_) node->marked = false;
     if (loaded_) {
-      mark(segment_node_);
-      for (const BranchDef* branch : branches_) mark(branch->owner);
+      const Segment& segment = active();
+      mark(segment.node);
+      for (const BranchDef* branch : segment.branches) mark(branch->owner);
     }
     if (has_splice_) mark(splice_node_);
     pool_.erase(std::remove_if(pool_.begin(), pool_.end(), [](const std::unique_ptr<PlanNode>& node) { return !node->marked; }),
                 pool_.end());
-    std::size_t largest = branches_.size();
+    std::size_t largest = active().branches.size();
     for (const auto& node : pool_) largest = std::max(largest, node->sorted_branches.size());
-    reserve_lists(largest);
+    for (Segment& segment : slots_) segment.branches.reserve(largest);
+    due_.reserve(largest);
+    reserve_events();
   }
 
-  static void mark(const PlanNode* node) {
-    if (node == nullptr || node->marked) return;
-    node->marked = true;
-    for (const BranchDef& branch : node->branches) mark(branch.then);
+  // Room for every event and list entry the held plans can still produce in ticks: each plan node starts a
+  // segment at most once (a branch is decided once, a splice taken once), firing each of its triggers once,
+  // deciding each branch once, and ending once; a switch drops each pending name at most once.
+  void reserve_events() {
+    std::size_t events = 4;
+    std::size_t entries = splice_replaced_.size() + 1;
+    for (const auto& node : pool_) {
+      events += node->triggers.size() + 2 * node->branches.size() + 2;
+      entries += node->triggers.size() + node->branches.size();
+    }
+    grow(events_, events_.size() + events);
+    grow(lists_, lists_.size() + entries);
   }
 
-  void reserve_lists(std::size_t size) {
-    branches_.reserve(size);
-    due_.reserve(size);
+  template <typename T>
+  static void grow(std::vector<T>& queue, std::size_t needed) {
+    if (queue.capacity() < needed) queue.reserve(std::max(needed, 2 * queue.capacity()));
+  }
+
+  void mark(const PlanNode* root) {
+    if (root == nullptr || root->marked) return;
+    // WHY a stack and not recursion: a plan may nest decision points thousands deep (the Python law takes them).
+    mark_stack_.clear();
+    mark_stack_.push_back(root);
+    root->marked = true;
+    while (!mark_stack_.empty()) {
+      const PlanNode* node = mark_stack_.back();
+      mark_stack_.pop_back();
+      for (const BranchDef& branch : node->branches) {
+        if (branch.then != nullptr && !branch.then->marked) {
+          branch.then->marked = true;
+          mark_stack_.push_back(branch.then);
+        }
+      }
+    }
   }
 
   // _check_starts_at: the candidate's first sample (TrajectorySampler.sample at its start, not held) against the
@@ -561,55 +777,99 @@ class BranchingJointTrajectoryController {
     return false;
   }
 
-  // _check_branches: each branch of `node` (in the order given), and each nested one on its own clock, starts at
-  // its owner's state at its at_s. The first failure wins, depth first, as the Python recursion raises.
-  bool check_branches(const Sampler& owner, long long owner_names, const PlanNode& node, PlanCheck* check) const {
-    for (const BranchDef& branch : node.branches) {
+  static bool deferred(PlanCheck* check, long long name, long long error_ref) {
+    check->error = static_cast<int>(PlanError::kBadTrajectory);
+    check->branch = name;
+    check->bad_ref = error_ref;
+    return false;
+  }
+
+  // _check_branches: each branch of `root` (in the order given), and each nested one on its own clock, starts at
+  // its owner's state at its at_s. The first failure wins, depth first, as the Python recursion raises; a member
+  // that could not be read raises where the Python reads it.
+  bool check_branches(const Sampler& owner, long long owner_names, const PlanNode& root, PlanCheck* check) const {
+    struct Frame {
+      const PlanNode* node;
+      const Sampler* owner;
+      long long names;
+      std::size_t next;
+    };
+    // WHY a stack and not recursion: the Python law checks plans nested about a thousand deep.
+    std::vector<Frame> stack;
+    stack.push_back(Frame{&root, &owner, owner_names, 0});
+    while (!stack.empty()) {
+      Frame& frame = stack.back();
+      if (frame.next >= frame.node->branches.size()) {
+        stack.pop_back();
+        continue;
+      }
+      const BranchDef& branch = frame.node->branches[frame.next++];
+      if (branch.error == kBranchBadAt) return deferred(check, 0, branch.error_ref);
+      const Sampler& branch_owner = *frame.owner;
+      const long long names = frame.names;
       JointVector position, velocity, effort;
-      sample_held(owner, owner.start_time + branch.at_s, position.data(), velocity.data(), effort.data());
+      sample_held(branch_owner, branch_owner.start_time + branch.at_s, position.data(), velocity.data(), effort.data());
+      if (python_effects.fault != 0) {
+        check->error = static_cast<int>(PlanError::kFault);
+        return false;
+      }
       const PlanNode& then = *branch.then;
-      if (then.bad) {
-        check->error = static_cast<int>(PlanError::kBadTrajectory);
-        check->branch = branch.ref;
-        check->bad_ref = then.bad_ref;
+      if (then.bad) return deferred(check, 0, then.bad_ref);
+      if (branch.error == kBranchBadName) return deferred(check, 0, branch.error_ref);
+      if (!check_starts_at(then, names, position.data(), velocity.data(), check)) {
+        check->branch = branch.name;
         return false;
       }
-      if (!check_starts_at(then, owner_names, position.data(), velocity.data(), check)) {
-        check->branch = branch.ref;
-        return false;
-      }
-      if (!check_branches(then.sampler, then.names, then, check)) return false;
+      if (branch.error == kBranchBadNested) return deferred(check, 0, branch.error_ref);
+      stack.push_back(Frame{&then, &then.sampler, then.names, 0});
     }
     return true;
   }
 
   // _start_segment: the JTC's own load of the node's trajectory (status running, no hold), the next input, and a
-  // segment whose pending events are the node's.
-  void start_segment(const PlanNode& node, long long name, double clock, bool fresh) {
+  // segment whose pending events are the node's. While a decision is in progress the segment it decides stays
+  // as it is (the Python's local `segment`), so the new one goes to the other slot. False (the trajectory loaded
+  // and the input counted, as Python's, the segment unchanged) when a trigger of the node could not be read.
+  bool start_segment(const PlanNode& node, long long name, double clock, bool fresh) {
     active_ = node.sampler;
+    // WHY the joints too: a switch joins the segment it was checked against, which a guard's load may have
+    // replaced meanwhile (the Python's _load re-reads the joints every time); the per-joint settings were
+    // checked for every load, so only a scalar setting can be in force across joint sets.
+    joints_ = node.sampler.joints();
+    active_names_ = node.names;
     hold_latched_ = false;
     worst_joint_ = -1;
     worst_error_ = 0.0;
     status_ = Status::kRunning;
     ++active_input_;
-    loaded_ = true;
-    segment_name_ = name;
-    segment_node_ = &node;
-    trigger_cursor_ = 0;
-    branches_.assign(node.sorted_branches.begin(), node.sorted_branches.end());
-    clock_ = clock;
-    fresh_ = fresh;
-    processed_to_ = clock;
-    segment_done_ = false;
     switched_ = true;
+    if (node.bad_triggers != 0) {
+      // WHY the trajectory is loaded but no segment made: the Python's _start_segment loads, counts the input,
+      // then raises sorting the triggers; the segment before it (None before the first load) stays.
+      raised_ref_ = node.bad_triggers;
+      return false;
+    }
+    loaded_ = true;
+    if (deciding_ == active_slot_) active_slot_ = 1 - active_slot_;
+    Segment& segment = active();
+    segment.name = name;
+    segment.node = &node;
+    segment.trigger_cursor = 0;
+    segment.branches.assign(node.sorted_branches.begin(), node.sorted_branches.end());
+    segment.clock = clock;
+    segment.fresh = fresh;
+    segment.processed_to = clock;
+    segment.done = false;
+    return true;
   }
 
   // _process_events: fire every event the clock crossed this tick, in time order, following switches into the
-  // new segment with the overshoot. False when a guard raised (the tick stops there, as the Python's does).
-  bool process_events(bool inclusive, GuardFn guard, void* context) {
+  // new segment with the overshoot. Returns 0, or the tick's negative code where the Python's raised.
+  int process_events(bool inclusive, GuardFn guard, TriggerFn trigger_fn, void* context) {
     for (;;) {
-      const double reach = clock_ + kCrossingToleranceS;
-      const double lowest = processed_to_;
+      Segment& segment = active();
+      const double reach = segment.clock + kCrossingToleranceS;
+      const double lowest = segment.processed_to;
       const auto crossed = [inclusive, lowest, reach](double at_s) {
         return (inclusive ? at_s >= lowest : at_s > lowest) && at_s <= reach;
       };
@@ -624,83 +884,99 @@ class BranchingJointTrajectoryController {
           best = order;
         }
       };
-      if (trigger_cursor_ < segment_node_->triggers.size() && crossed(segment_node_->triggers[trigger_cursor_].at_s)) {
-        offer(segment_node_->triggers[trigger_cursor_].at_s, 0);
+      const auto& triggers = segment.node->triggers;
+      if (segment.trigger_cursor < triggers.size() && crossed(triggers[segment.trigger_cursor].at_s)) {
+        offer(triggers[segment.trigger_cursor].at_s, 0);
       }
-      if (!branches_.empty() && crossed(branches_.front()->at_s)) offer(branches_.front()->at_s, 1);
+      if (!segment.branches.empty() && crossed(segment.branches.front()->at_s)) offer(segment.branches.front()->at_s, 1);
       double unused = 0.0;
-      if (has_splice_ && overshoot_s(clock_, splice_at_, &unused)) offer(splice_at_, 2);
+      if (has_splice_ && overshoot_s(segment.clock, splice_at_, &unused)) offer(splice_at_, 2);
       if (best < 0) {
         // WHY not std::max: Python's max(processed_to, clock) keeps its first argument unless the second is greater.
-        processed_to_ = (clock_ > processed_to_) ? clock_ : processed_to_;
-        return true;
+        segment.processed_to = (segment.clock > segment.processed_to) ? segment.clock : segment.processed_to;
+        return 0;
       }
       double late_s = 0.0;
-      overshoot_s(clock_, best_at, &late_s);
+      overshoot_s(segment.clock, best_at, &late_s);
       if (best == 0) {
-        const TriggerDef& trigger = segment_node_->triggers[trigger_cursor_++];
-        emit(BranchingEventKind::kTrigger, trigger.name, best_at, late_s, trigger.ref);
+        const TriggerDef fired = triggers[segment.trigger_cursor++];
+        long long payload = fired.ref;
+        // WHY asked as it fires: the Python law copies the payload into the event right here.
+        if (trigger_fn != nullptr && trigger_fn(context, fired.ref, late_s, &payload) < 0) return kGuardRaised;
+        emit(BranchingEventKind::kTrigger, fired.name, best_at, late_s, payload);
         continue;
       }
       if (best == 1) {
         int taken = 0;
-        if (!decide_branches(best_at, late_s, guard, context, &taken)) return false;
+        const int decided = decide_branches(best_at, late_s, guard, context, &taken);
+        if (decided < 0) return decided;
         if (taken) inclusive = true;  // the new segment's events at its t = 0 are pending
         continue;
       }
       const PlanNode& node = *splice_node_;
       const long long name = splice_name_;
       has_splice_ = false;
-      const long long begin = static_cast<long long>(list_written_);
+      const long long begin = static_cast<long long>(lists_.size());
       int dropped_triggers = 0, dropped_branches = 0;
-      drop_after(&dropped_triggers, &dropped_branches);
+      drop_after(segment, &dropped_triggers, &dropped_branches);
       int replaced = 0;
       for (long long ref : splice_replaced_) {
         push_list(ref);
         ++replaced;
       }
-      start_segment(node, name, late_s, false);
+      if (!start_segment(node, name, late_s, false)) return kPlanRaised;
       // WHY the new segment's at_s == 0 events still fire: the switch instant is its t = 0.
-      processed_to_ = 0.0;
+      active().processed_to = 0.0;
       inclusive = true;
       emit(BranchingEventKind::kSplice, name, best_at, late_s, 0, 0, begin, dropped_triggers, dropped_branches, replaced);
     }
   }
 
   // _decide_branches: every branch at this instant in arm order; the first true guard switches, the others are
-  // declined.
-  bool decide_branches(double at_s, double late_s, GuardFn guard, void* context, int* taken_out) {
+  // declined. A guard may call this controller's inputs: the segment being decided stays the one it began on.
+  int decide_branches(double at_s, double late_s, GuardFn guard, void* context, int* taken_out) {
+    const int slot = active_slot_;
+    Segment& segment = slots_[slot];
     due_.clear();
     std::size_t kept = 0;
-    for (std::size_t index = 0; index < branches_.size(); ++index) {
-      const BranchDef* branch = branches_[index];
+    for (std::size_t index = 0; index < segment.branches.size(); ++index) {
+      const BranchDef* branch = segment.branches[index];
       if (branch->at_s == at_s) {
         due_.push_back(branch);
       } else {
-        branches_[kept++] = branch;
+        segment.branches[kept++] = branch;
       }
     }
-    branches_.resize(kept);
-    processed_to_ = (at_s > processed_to_) ? at_s : processed_to_;
+    segment.branches.resize(kept);
+    segment.processed_to = (at_s > segment.processed_to) ? at_s : segment.processed_to;
+    deciding_ = slot;
     const BranchDef* taken = nullptr;
-    for (const BranchDef* branch : due_) {
+    const std::size_t due = due_.size();
+    for (std::size_t index = 0; index < due; ++index) {
+      const BranchDef* branch = due_[index];
       if (taken != nullptr) {
         emit(BranchingEventKind::kBranchDeclined, branch->name, at_s, 0.0, taken->name, BranchingEvent::kTakenReason);
         continue;
       }
       const int answer = guard == nullptr ? 0 : guard(context, branch->ref);
-      if (answer < 0) return false;
+      if (answer < 0) {
+        deciding_ = -1;
+        return kGuardRaised;
+      }
       if (answer) {
         taken = branch;
         // Triggers at this very instant were already fired (they sort first); later ones go.
-        const long long begin = static_cast<long long>(list_written_);
+        const long long begin = static_cast<long long>(lists_.size());
         int dropped_triggers = 0, dropped_branches = 0;
-        drop_after(&dropped_triggers, &dropped_branches);
+        drop_after(slots_[slot], &dropped_triggers, &dropped_branches);
         const bool dropped_splice = has_splice_;
         const long long splice_name = splice_name_;
         has_splice_ = false;
-        start_segment(*branch->then, branch->name, late_s, false);
-        processed_to_ = 0.0;
+        if (!start_segment(*branch->then, branch->name, late_s, false)) {
+          deciding_ = -1;
+          return kPlanRaised;
+        }
+        active().processed_to = 0.0;
         // WHY the splice is dropped: it was planned without knowing the guard's outcome, on a clock that is no
         // longer running.
         emit(BranchingEventKind::kBranchTaken, branch->name, at_s, late_s, dropped_splice ? splice_name : 0,
@@ -709,43 +985,64 @@ class BranchingJointTrajectoryController {
         emit(BranchingEventKind::kBranchDeclined, branch->name, at_s);
       }
     }
+    deciding_ = -1;
     *taken_out = taken != nullptr ? 1 : 0;
-    return true;
+    return 0;
   }
 
-  // _drop_after: the segment's pending triggers' and branches' names go to the list ring; the segment keeps none.
-  void drop_after(int* dropped_triggers, int* dropped_branches) {
-    const auto& triggers = segment_node_->triggers;
-    for (std::size_t index = trigger_cursor_; index < triggers.size(); ++index) {
+  // _drop_after: the segment's pending triggers' and branches' names go to the list queue; it keeps none.
+  void drop_after(Segment& segment, int* dropped_triggers, int* dropped_branches) {
+    const auto& triggers = segment.node->triggers;
+    for (std::size_t index = segment.trigger_cursor; index < triggers.size(); ++index) {
       push_list(triggers[index].name);
       ++*dropped_triggers;
     }
-    trigger_cursor_ = triggers.size();
-    for (const BranchDef* branch : branches_) {
+    segment.trigger_cursor = triggers.size();
+    for (const BranchDef* branch : segment.branches) {
       push_list(branch->name);
       ++*dropped_branches;
     }
-    branches_.clear();
+    segment.branches.clear();
+  }
+
+  // The command at the active segment's clock and its done event: the end of a tick.
+  int finish(const double* measured, int state) {
+    Segment& segment = active();
+    const int commanded = command_at(active_.start_time + segment.clock, measured, state);
+    if (commanded < 0) return commanded;  // WHY no done event: the Python tick raised before it
+    if (status_ == Status::kDone && !segment.done) {
+      segment.done = true;
+      emit(BranchingEventKind::kDone, segment.name, segment.clock);
+    }
+    return static_cast<int>(status_) | (switched_ ? kSwitched : 0) | (hold_latched_ ? kHold : 0);
   }
 
   // The JTC's _command_at without a fade (this controller never blends): the hold, or the trajectory at `time`
-  // with its end at rest, then the path-tolerance guard.
-  void command_at(double time, const double* measured) {
+  // with its end at rest, then the path-tolerance guard. The state is checked where the Python reads it.
+  int command_at(double time, const double* measured, int state) {
     if (hold_latched_) {
+      if ((state & kStateCheckOk) == 0) return kStateCheck;
       for (std::size_t joint = 0; joint < joints_; ++joint) {
         position_[joint] = hold_[joint];
         velocity_[joint] = 0.0;
         effort_[joint] = 0.0;
       }
-      return;
+      return 0;
     }
     active_.sample(time, position_.data(), velocity_.data(), effort_.data());
+    if (python_effects.fault != 0) return kFaultRaised;
     if (time + kEndToleranceS >= active_.end_time) {
       // WHY at rest: the hold after the end must not carry the last sample's velocity into the board's PD.
       for (std::size_t joint = 0; joint < joints_; ++joint) velocity_[joint] = 0.0;
       if (status_ == Status::kRunning) status_ = Status::kDone;
     }
-    if (has_tolerance_) path_guard(measured);
+    if (has_tolerance_) {
+      if ((state & kStatePositionsOk) == 0) return (state & kStateCheckOk) != 0 ? kStatePositions : kStateCheck;
+      path_guard(measured);
+    } else if ((state & kStateCheckOk) == 0) {
+      return kStateCheck;
+    }
+    return 0;
   }
 
   // Path tolerance: any joint off the path (or a NaN measurement) aborts and latches the hold.
@@ -753,11 +1050,15 @@ class BranchingJointTrajectoryController {
     JointVector error{};
     std::array<bool, kMaxJoints> off_path{};
     bool any_off = false;
+    unsigned flags = 0;
     for (std::size_t joint = 0; joint < joints_; ++joint) {
-      error[joint] = std::fabs(position_[joint] - measured[joint]);
+      const double difference = position_[joint] - measured[joint];
+      flags |= np_flags(position_[joint], measured[joint], difference);
+      error[joint] = std::fabs(difference);
       off_path[joint] = !(error[joint] <= tolerance_[joint]);
       any_off = any_off || off_path[joint];
     }
+    report_numpy(kNpSubtract, flags);  // np.abs(position - measured)
     if (!any_off) return;
     const int worst = worst_of(joints_, error.data(), off_path.data());
     worst_joint_ = worst;
@@ -773,30 +1074,9 @@ class BranchingJointTrajectoryController {
     hold_latched_ = true;
   }
 
-  int backlog_flag() const {
-    const std::uint64_t floor = event_count_ > 0 ? static_cast<std::uint64_t>(events_[event_head_].list_begin) : list_written_;
-    const bool high = event_count_ > kEventCapacity / 2 || list_written_ - floor > kListCapacity / 2;
-    return high ? kBacklog : 0;
-  }
+  int backlog_flag() const { return event_head_ < events_.size() ? kBacklog : 0; }
 
-  int code() const {
-    return static_cast<int>(status_) | (switched_ ? kSwitched : 0) | (hold_latched_ ? kHold : 0) | backlog_flag();
-  }
-
-  void drop_oldest_event() {
-    event_head_ = (event_head_ + 1) % kEventCapacity;
-    --event_count_;
-  }
-
-  void push_list(long long ref) {
-    // Full: the oldest events go (their entries with them). A caller that drains never gets here.
-    while (event_count_ > 0 &&
-           list_written_ - static_cast<std::uint64_t>(events_[event_head_].list_begin) >= kListCapacity) {
-      drop_oldest_event();
-    }
-    lists_[list_written_ % kListCapacity] = ref;
-    ++list_written_;
-  }
+  void push_list(long long ref) { lists_.push_back(ref); }  // capacity reserved: see reserve_events
 
   void emit(BranchingEventKind kind, long long name, double clock_s, double late_s = 0.0, long long aux = 0,
             int flags = 0, long long list_begin = -1, int dropped_triggers = 0, int dropped_branches = 0,
@@ -808,15 +1088,14 @@ class BranchingJointTrajectoryController {
     event.dropped_branches = dropped_branches;
     event.replaced = replaced;
     event.name = name;
-    event.segment = segment_name_;
+    event.segment = loaded_ ? active().name : 0;
     event.aux = aux;
-    event.list_begin = list_begin < 0 ? static_cast<long long>(list_written_) : list_begin;
+    event.list_begin = list_begin < 0 ? static_cast<long long>(lists_.size()) : list_begin;
     event.time_s = time_s_;
     event.clock_s = clock_s;
     event.late_s = late_s;
-    if (event_count_ == kEventCapacity) drop_oldest_event();  // full: the oldest goes
-    events_[(event_head_ + event_count_) % kEventCapacity] = event;
-    ++event_count_;
+    if (!in_tick_) grow(events_, events_.size() + 1);  // a load, outside any tick, may allocate
+    events_.push_back(event);                           // in a tick: capacity reserved (reserve_events)
   }
 
   double tol_rad_;
@@ -841,16 +1120,17 @@ class BranchingJointTrajectoryController {
   JointVector velocity_{};
   JointVector effort_{};
   JointVector hold_{};
-  // The active segment.
-  long long segment_name_ = 0;
-  const PlanNode* segment_node_ = nullptr;  // its triggers
-  std::size_t trigger_cursor_ = 0;          // the first trigger not fired yet
-  std::vector<const BranchDef*> branches_;  // its pending branches, in at_s order
-  std::vector<const BranchDef*> due_;       // scratch: the branches decided at one instant
-  double clock_ = 0.0;
-  bool fresh_ = true;
-  double processed_to_ = 0.0;
-  bool segment_done_ = false;
+  // The segments: the active one, and the one a decision in progress began on when a guard's load replaced it.
+  std::array<Segment, 2> slots_{};
+  int active_slot_ = 0;
+  int deciding_ = -1;  // the slot a decision is in progress on
+  std::vector<const BranchDef*> due_;  // scratch: the branches decided at one instant
+  // The tick in progress.
+  bool in_tick_ = false;
+  bool paused_ = false;
+  bool collect_pending_ = false;
+  unsigned long long loads_ = 0;
+  long long raised_ref_ = 0;
   // The pending splice.
   bool has_splice_ = false;
   const PlanNode* splice_node_ = nullptr;
@@ -860,12 +1140,11 @@ class BranchingJointTrajectoryController {
   // Plans.
   std::vector<std::unique_ptr<PlanNode>> staged_;
   std::vector<std::unique_ptr<PlanNode>> pool_;
-  // Events: a ring of events and a ring of their list entries (names).
+  std::vector<const PlanNode*> mark_stack_;
+  // Events, oldest first from event_head_, and their list entries (names); unbounded as the Python's list.
   std::vector<BranchingEvent> events_;
   std::size_t event_head_ = 0;
-  std::size_t event_count_ = 0;
   std::vector<long long> lists_;
-  std::uint64_t list_written_ = 0;
 };
 
 }  // namespace robot_controllers

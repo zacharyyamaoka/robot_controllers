@@ -1138,3 +1138,43 @@ robot_msgs `ConditionalJointTrajectory` / `TrajectoryBranch` messages, returns i
    scenarios build): the non-inclusive crossing test after a tick, `processed_to` after a decision, and sampling a
    candidate's start held or not (they differ only for a one-sample splice or branch, which no scenario reaches past
    its joint-name check). The C++ follows the Python there line by line.
+
+## Amendment 11 (2026-12-02: the C++ twins after breaker round 1; additive)
+
+Two independent breakers (`tests/test_cpp_parity_fuzz_numeric.py`, `tests/test_cpp_parity_fuzz_sequences.py`, read-only
+to the port) found where the twins of amendments 9 and 10 still differed from the Python laws, all at edges. Each is
+now the Python's behaviour:
+
+1. **What the Python law does beside its numbers is the twin's too.** `sampling.hpp` keeps a per-thread record
+   (`PythonEffects`): where the Python would raise (`IndexError` out of the sampler's bisect at a NaN time, e.g.
+   `predicted_state(nan)` or `inf - inf` once the clock has overflowed; `ZeroDivisionError` / `OverflowError` of
+   `curvature / blend_s**2` for a blend under about 1.5e-162 s or over about 1.34e154 s) and which numpy ufunc calls
+   would warn (overflow, invalid value, divide by zero; "scalar ..." for numpy scalars), in the Python's order. The
+   C ABI hands each call's record back (`EffectsOut`, `EffectsCall` keeps nested calls apart) and the adapters warn or
+   raise from it under `numpy.geterr()`, so `python -W error` and `numpy.seterr(all="raise")` raise on both. Underflow
+   is not tracked (numpy ignores it by default).
+2. **The state is read where the Python reads it.** The adapters read the measured state before the call but pass its
+   failure to the law (`StateRead` bits), which raises it after the clock, the events, the switch and the sample, as
+   the Python's `_command_at`. Amendment 2 item 5 is withdrawn: the state after such a tick is the Python's.
+3. **Zero joints run**, as on the Python laws (no `kNoJoints` refusal).
+4. **Branching: events are an unbounded queue**, as the Python's list (capacity reserved at every load, splice, arm
+   and drain for every event the held plans can still fire, so a tick still never allocates); `rc_bjtc_backlog`
+   sizes the drain, so no event with many dropped names stalls the queue. A trigger's payload is copied as it fires
+   (a callback), a guard closing over its controller sees the live status, message and trajectory, and a guard may
+   call `load` / `splice` / `arm_branch` / `disarm` on its own controller: the decision goes on with the segment it
+   began on, nothing the tick holds is freed before the tick ends, and a load pauses the tick (`kNeedState`) so the
+   state is read for the joints now loaded. A guard that ticks its own controller is refused with RuntimeError.
+5. **Branching: plan members are read in the Python's order.** The splice and arm checks that need no plan run
+   first (`rc_bjtc_splice_check`, `rc_bjtc_arm_check`); a member whose attribute raises is staged as a deferred error
+   and raised where `_check_branches` or `_Segment` reads it; staging and the law's checks use work lists, not
+   recursion, so plans nested 1000 deep load.
+6. **Attributes written after the build act as on the Python laws:** `config.blend_s` is read at every switch and
+   prediction, `path_tolerance_rad` / `max_effort_nm` are the build-time settings, `continuity_tol_rad(_s)` are read at
+   every check, `time_s` and `active_input` can be written. `submit(measured=...)` broadcasts a short position vector
+   as numpy does (or raises numpy's own ValueError) and never reads past its end.
+7. **The C ABI only grows.** JTC: `rc_jtc_tick4`, `rc_jtc_predict2`, `rc_jtc_submit2`, `rc_jtc_effects_size`;
+   `rc_jtc_features()` is 3, `rc_jtc_abi_version()` stays 1 and every earlier symbol is unchanged. Branching:
+   `rc_bjtc_tick2`, `rc_bjtc_tick_finish`, `rc_bjtc_load2` / `splice2` / `arm2` / `predict2` / `predict_accel2`, the two
+   checks, `rc_bjtc_stage_branch2`, `rc_bjtc_stage_bad_triggers`, the setters, `rc_bjtc_backlog`, `rc_bjtc_raised_ref`;
+   `rc_bjtc_abi_version()` stays 1 (the PlanCheck `branch` field now carries the branch's name reference). The
+   effects record is a `thread_local` in the headers; a C++ caller that never reads it pays a few comparisons a tick.

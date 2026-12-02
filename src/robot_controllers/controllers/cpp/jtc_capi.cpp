@@ -31,8 +31,9 @@ extern "C" {
 int rc_jtc_abi_version(void) { return 1; }
 
 // 2 = contract v2 (CONTRACT amendment 9): the rc_jtc_*2 functions, submit and the rest below. A library
-// without this symbol is contract v1 only.
-int rc_jtc_features(void) { return 2; }
+// without this symbol is contract v1 only. 3 = the Python law's effects too (rc_jtc_tick4, rc_jtc_predict2,
+// rc_jtc_submit2; CONTRACT amendment 11).
+int rc_jtc_features(void) { return 3; }
 
 int rc_jtc_max_joints(void) { return static_cast<int>(robot_controllers::JointTrajectoryController::kMaxJoints); }
 
@@ -153,7 +154,7 @@ int rc_jtc_submit(void* handle, long long bad_ref, size_t samples, size_t joints
   auto& controller = static_cast<Handle*>(handle)->controller;
   robot_controllers::Sampler candidate;
   robot_controllers::SubmitRequest request;
-  if (times != nullptr && positions != nullptr && samples > 0 && joints == controller.joints()) {
+  if (times != nullptr && (positions != nullptr || joints == 0) && samples > 0 && joints == controller.joints()) {
     const robot_controllers::TrajectoryView view{times, positions, velocities, effort, samples, joints};
     candidate = robot_controllers::Sampler::of(view, accelerations, tag);
     request.trajectory = &candidate;
@@ -215,6 +216,71 @@ size_t rc_jtc_live_refs(const void* handle, long long* out, size_t capacity) {
 
 size_t rc_jtc_live_tags(const void* handle, long long* out, size_t capacity) {
   return static_cast<const Handle*>(handle)->controller.live_tags(out, capacity);
+}
+
+// --- what the Python law does beside its numbers (rc_jtc_features() >= 3) --------------------------------------
+// Each call below also writes, when it recorded any, where the Python law would have raised and which numpy
+// operations would have warned (robot_controllers::EffectsOut), so the adapter raises and warns as the reference.
+
+size_t rc_jtc_effects_size(void) { return sizeof(robot_controllers::EffectsOut); }
+
+// One tick with the measured state read in advance by the caller, who may have failed to (`state`: StateRead
+// bits). Writes the command as rc_jtc_tick3 does and returns its code | 16 when `effects` was written, or a
+// TickError (< 0; `effects` written too) at the point the Python law raises, with what came before it done.
+int rc_jtc_tick4(void* handle, const double* measured_positions, int state, double dt, double* out,
+                 robot_controllers::EffectsOut* effects) {
+  auto* held = static_cast<Handle*>(handle);
+  auto& controller = held->controller;
+  const robot_controllers::EffectsCall call;
+  const long long started = thread_cpu_ns();
+  const int ticked = controller.tick_checked(measured_positions, dt, state);
+  held->law_cpu_ns = thread_cpu_ns() - started;
+  if (ticked < 0) {
+    call.write(effects);
+    return ticked;
+  }
+  const std::size_t joints = controller.joints();
+  const double* position = controller.position();
+  const double* velocity = controller.velocity();
+  const double* effort = controller.feedforward_effort();
+  for (std::size_t joint = 0; joint < joints; ++joint) {
+    out[joint] = position[joint];
+    out[joints + joint] = velocity[joint];
+    out[2 * joints + joint] = effort[joint];
+  }
+  int code = static_cast<int>(controller.status()) | (controller.switched() ? 4 : 0) |
+             (controller.hold_latched() ? 8 : 0);
+  if (call.any()) {
+    call.write(effects);
+    code |= 16;
+  }
+  return code;
+}
+
+// rc_jtc_predict, returning 1 when `effects` was written (a fault means the Python law raises instead).
+int rc_jtc_predict2(const void* handle, double at_s, double* out_position, double* out_velocity,
+                    double* out_acceleration, robot_controllers::EffectsOut* effects) {
+  const robot_controllers::EffectsCall call;
+  static_cast<const Handle*>(handle)->controller.predicted_state(at_s, out_position, out_velocity, out_acceleration);
+  if (!call.any()) return 0;
+  call.write(effects);
+  return 1;
+}
+
+// rc_jtc_submit, writing `effects` (always) for the adapter to replay; out->reason == 8 is a fault.
+int rc_jtc_submit2(void* handle, long long bad_ref, size_t samples, size_t joints, const double* times,
+                   const double* positions, const double* velocities, const double* accelerations,
+                   const double* effort, long long tag, int has_at, double at_s, long long name,
+                   const double* continuity_tol_rad, const double* continuity_tol_rad_s,
+                   const double* start_tolerance_rad, int measured_mode, const double* measured, long long text_ref,
+                   long long detail_ref, robot_controllers::SubmitResult* out,
+                   robot_controllers::EffectsOut* effects) {
+  const robot_controllers::EffectsCall call;
+  const int accepted = rc_jtc_submit(handle, bad_ref, samples, joints, times, positions, velocities, accelerations,
+                                     effort, tag, has_at, at_s, name, continuity_tol_rad, continuity_tol_rad_s,
+                                     start_tolerance_rad, measured_mode, measured, text_ref, detail_ref, out);
+  call.write(effects);
+  return accepted;
 }
 
 }  // extern "C"
