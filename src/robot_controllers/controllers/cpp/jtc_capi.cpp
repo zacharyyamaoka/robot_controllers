@@ -26,8 +26,13 @@ long long thread_cpu_ns() {
 
 extern "C" {
 
-// Bumped whenever a signature below changes; the adapter refuses a library of another version.
+// Bumped whenever a signature below changes; the adapter refuses a library of another version. Symbols are
+// only ever added under the same version: see rc_jtc_features for what a library has.
 int rc_jtc_abi_version(void) { return 1; }
+
+// 2 = contract v2 (CONTRACT amendment 9): the rc_jtc_*2 functions, submit and the rest below. A library
+// without this symbol is contract v1 only.
+int rc_jtc_features(void) { return 2; }
 
 int rc_jtc_max_joints(void) { return static_cast<int>(robot_controllers::JointTrajectoryController::kMaxJoints); }
 
@@ -88,5 +93,121 @@ double rc_jtc_worst_error(const void* handle) {
 }
 
 long long rc_jtc_law_cpu_ns(const void* handle) { return static_cast<const Handle*>(handle)->law_cpu_ns; }
+
+// --- contract v2 (rc_jtc_features() >= 2) ------------------------------------------------------------------
+
+// rc_jtc_load with the trajectory's accelerations (may be null), the caller's tag for the trajectory and its
+// reference for the joint names. replace = 1 also drops a pending submit (a `replaced` event).
+int rc_jtc_load2(void* handle, int replace, size_t samples, size_t joints, const double* times,
+                 const double* positions, const double* velocities, const double* accelerations,
+                 const double* effort, long long tag, const double* path_tolerance_rad, const double* max_effort_nm,
+                 long long names_ref) {
+  auto& controller = static_cast<Handle*>(handle)->controller;
+  const robot_controllers::TrajectoryView view{times, positions, velocities, effort, samples, joints};
+  const auto error =
+      replace ? controller.replace_input(view, accelerations, tag, path_tolerance_rad, max_effort_nm, names_ref)
+              : controller.load(view, accelerations, tag, path_tolerance_rad, max_effort_nm, names_ref);
+  return static_cast<int>(error);
+}
+
+void rc_jtc_set_blend(void* handle, double blend_s) { static_cast<Handle*>(handle)->controller.set_blend_s(blend_s); }
+
+// One tick: writes the command and returns status | 4 when it switched to the pending trajectory | 8 when the
+// command is the latched hold, or -1 when dt is invalid (nothing changed).
+int rc_jtc_tick2(void* handle, const double* measured_positions, double dt, double* out_position,
+                 double* out_velocity, double* out_effort) {
+  auto* state = static_cast<Handle*>(handle);
+  auto& controller = state->controller;
+  const long long started = thread_cpu_ns();
+  const bool ticked = controller.tick(measured_positions, dt);
+  state->law_cpu_ns = thread_cpu_ns() - started;
+  if (!ticked) return -1;
+  const std::size_t joints = controller.joints();
+  const double* position = controller.position();
+  const double* velocity = controller.velocity();
+  const double* effort = controller.feedforward_effort();
+  for (std::size_t joint = 0; joint < joints; ++joint) {
+    out_position[joint] = position[joint];
+    out_velocity[joint] = velocity[joint];
+    out_effort[joint] = effort[joint];
+  }
+  return static_cast<int>(controller.status()) | (controller.switched() ? 4 : 0) |
+         (controller.hold_latched() ? 8 : 0);
+}
+
+// submit: `times` null means the caller found the trajectory bad (`bad_ref` says why). measured_mode is a
+// robot_controllers::MeasuredMode. Returns 1 when accepted; `out` holds the answer either way.
+int rc_jtc_submit(void* handle, long long bad_ref, size_t samples, size_t joints, const double* times,
+                  const double* positions, const double* velocities, const double* accelerations,
+                  const double* effort, long long tag, int has_at, double at_s, long long name,
+                  const double* continuity_tol_rad, const double* continuity_tol_rad_s,
+                  const double* start_tolerance_rad, int measured_mode, const double* measured, long long text_ref,
+                  long long detail_ref, robot_controllers::SubmitResult* out) {
+  auto& controller = static_cast<Handle*>(handle)->controller;
+  robot_controllers::Sampler candidate;
+  robot_controllers::SubmitRequest request;
+  if (times != nullptr && positions != nullptr && samples > 0 && joints == controller.joints()) {
+    const robot_controllers::TrajectoryView view{times, positions, velocities, effort, samples, joints};
+    candidate = robot_controllers::Sampler::of(view, accelerations, tag);
+    request.trajectory = &candidate;
+  }
+  request.bad_ref = bad_ref;
+  request.has_at = has_at != 0;
+  request.at_s = at_s;
+  request.name = name;
+  request.continuity_tol_rad = continuity_tol_rad;
+  request.continuity_tol_rad_s = continuity_tol_rad_s;
+  request.start_tolerance_rad = start_tolerance_rad;
+  request.measured_mode = static_cast<robot_controllers::MeasuredMode>(measured_mode);
+  request.measured = measured;
+  request.text_ref = text_ref;
+  request.detail_ref = detail_ref;
+  return controller.submit(request, out) ? 1 : 0;
+}
+
+int rc_jtc_cancel_pending(void* handle) { return static_cast<Handle*>(handle)->controller.cancel_pending() ? 1 : 0; }
+
+void rc_jtc_predict(const void* handle, double at_s, double* out_position, double* out_velocity,
+                    double* out_acceleration) {
+  static_cast<const Handle*>(handle)->controller.predicted_state(at_s, out_position, out_velocity, out_acceleration);
+}
+
+double rc_jtc_time_remaining(const void* handle) {
+  return static_cast<const Handle*>(handle)->controller.time_remaining_s();
+}
+
+// Returns 1 when a trajectory is pending, with its name reference and switch time (has_at 0 = the next tick).
+int rc_jtc_pending(const void* handle, long long* name, int* has_at, double* at_s) {
+  const auto& controller = static_cast<const Handle*>(handle)->controller;
+  if (!controller.has_pending()) return 0;
+  *name = controller.pending_name();
+  *has_at = controller.pending_has_at() ? 1 : 0;
+  *at_s = controller.pending_at_s();
+  return 1;
+}
+
+long long rc_jtc_active_name(const void* handle) { return static_cast<const Handle*>(handle)->controller.active_name(); }
+
+long long rc_jtc_active_tag(const void* handle) { return static_cast<const Handle*>(handle)->controller.active_tag(); }
+
+int rc_jtc_hold_latched(const void* handle) {
+  return static_cast<const Handle*>(handle)->controller.hold_latched() ? 1 : 0;
+}
+
+size_t rc_jtc_event_size(void) { return sizeof(robot_controllers::Event); }
+
+size_t rc_jtc_submit_result_size(void) { return sizeof(robot_controllers::SubmitResult); }
+
+size_t rc_jtc_drain(void* handle, robot_controllers::Event* out, size_t capacity) {
+  return static_cast<Handle*>(handle)->controller.drain_events(out, capacity);
+}
+
+size_t rc_jtc_live_refs(const void* handle, long long* out, size_t capacity) {
+  return static_cast<const Handle*>(handle)->controller.live_refs(out, capacity);
+}
+
+size_t rc_jtc_live_tags(const void* handle, long long* out, size_t capacity) {
+  return static_cast<const Handle*>(handle)->controller.live_tags(out, capacity);
+}
 
 }  // extern "C"
