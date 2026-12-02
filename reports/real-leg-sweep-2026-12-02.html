@@ -1,0 +1,510 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Real-leg speed sweep</title><style>
+:root { color-scheme: light; --surface-0:#f6f5f2; --surface-1:#fcfcfb; --text-primary:#0b0b0b; --text-secondary:#52514e;
+  --text-muted:#76756f; --grid:#e4e3de; --axis:#b9b8b1; --ref:#8a8980; --series-1:#2a78d6; --series-2:#eb6834;
+  --series-3:#1baf7a; --border:#e4e3de; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { color-scheme: dark; --surface-0:#111110;
+  --surface-1:#1a1a19; --text-primary:#f0efec; --text-secondary:#c3c2b7; --text-muted:#9a998f; --grid:#2c2c2a;
+  --axis:#4a4a46; --ref:#8f8e85; --series-1:#3987e5; --series-2:#d95926; --series-3:#199e70; --border:#2c2c2a; } }
+:root[data-theme="dark"] { color-scheme: dark; --surface-0:#111110; --surface-1:#1a1a19; --text-primary:#f0efec;
+  --text-secondary:#c3c2b7; --text-muted:#9a998f; --grid:#2c2c2a; --axis:#4a4a46; --ref:#8f8e85; --series-1:#3987e5;
+  --series-2:#d95926; --series-3:#199e70; --border:#2c2c2a; }
+* { box-sizing: border-box; }
+body { margin:0; background:var(--surface-0); color:var(--text-primary);
+  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 1180px; margin: 0 auto; padding: 28px 16px 60px; }
+h1 { font-size: 24px; margin: 0 0 4px; } h2 { font-size: 18px; margin: 34px 0 6px; }
+.lead { font-size: 18px; line-height: 1.45; background: var(--surface-1); border: 1px solid var(--border);
+  border-radius: 10px; padding: 16px 18px; margin: 16px 0; }
+.muted, small { color: var(--text-secondary); } p { max-width: 900px; }
+.card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; padding: 14px; overflow-x: auto; }
+.chart { min-width: 760px; }
+svg { width: 100%; height: auto; display: block; font-family: inherit; }
+.grid { stroke: var(--grid); stroke-width: 1; } .axis { stroke: var(--axis); stroke-width: 1; }
+.ref { stroke: var(--ref); stroke-width: 1.5; stroke-dasharray: 2 3; }
+.tick { fill: var(--text-secondary); font-size: 12px; } .label { fill: var(--text-secondary); font-size: 13px; }
+.reflabel { fill: var(--text-secondary); font-size: 12px; } .direct { font-size: 13px; }
+.ptitle { fill: var(--text-primary); font-size: 13px; font-weight: 600; } .ptitle .muted { fill: var(--text-secondary); font-weight: 400; }
+.pt:hover { stroke-width: 4; }
+.grid3 { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 10px; }
+.grid3 > div { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; padding: 6px; }
+.legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 13px; margin: 8px 0; color: var(--text-secondary); }
+.legend span b { display:inline-block; width: 22px; height: 0; border-top: 2px solid; vertical-align: middle; margin-right: 5px; }
+.tablewrap { overflow-x: auto; background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; }
+table { border-collapse: collapse; width: 100%; font-size: 13.5px; }
+th, td { padding: 6px 10px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
+th { font-weight: 600; background: var(--surface-1); } table.num td { font-variant-numeric: tabular-nums; }
+tr:last-child td { border-bottom: none; } code { font-size: 12.5px; overflow-wrap: anywhere; }
+ul { padding-left: 20px; } li { margin: 3px 0; }
+</style></head>
+<body><main>
+<h1>Real-leg speed sweep <span class="muted" style="font-weight:400">— five-bar twin, sim only</span></h1>
+<div class="muted">run <code>20261202T233133Z</code> · commit <code>d175aa909a06</code> ·
+2002 episodes · 129 of 129 real legs · 2026-12-02 ·
+wall 13.9 min</div>
+
+<div class="lead">In the twin, the deployed trajectory controller tracks today's real pick legs to a median 3.96 mm at the claw while moving (real arm: 4.46 mm) and barely changes from 0.1× to 2× the flown speed (4.29 → 4.05 mm), because most of the error is a resting offset the controller holds even when still (4.44 mm 0.3 s after the stop, real arm 1.49 mm); the compliant input with no columns commands exactly the same (903 of 903 legs × speeds).</div>
+
+<h2>Claw-centre error against speed</h2>
+<p class="muted">Median over legs at each speed (flagged legs left out: see "What saturated or was too short").
+Hover a point for its value and leg count. 1× = the speed the leg was flown at on the real arm today.</p>
+<div class="legend"><span><b style="border-color:var(--series-1)"></b>(a) deployed trajectory controller</span><span><b style="border-color:var(--series-2);border-top-style:dotted"></b>(b) compliant input, no columns (hollow rings)</span><span><b style="border-color:var(--series-3)"></b>(c) compliant, soft z ×0.7 over the last 25 mm (descent legs only)</span><span><b style="border-color:var(--text-secondary);border-top-style:dashed"></b>dashed: 0.3 s after the stop</span><span><b style="border-color:var(--ref);border-top-style:dotted"></b>grey dotted: the real arm, same legs</span></div>
+<div class="card"><svg viewBox="0 0 860 400" role="img" aria-label="Claw-centre error against speed fraction" class="chart">
+<line x1="64" x2="560" y1="356.0" y2="356.0" class="grid"/>
+<text x="58" y="360.0" class="tick" text-anchor="end">0</text>
+<line x1="64" x2="560" y1="272.0" y2="272.0" class="grid"/>
+<text x="58" y="276.0" class="tick" text-anchor="end">2.5</text>
+<line x1="64" x2="560" y1="188.0" y2="188.0" class="grid"/>
+<text x="58" y="192.0" class="tick" text-anchor="end">5</text>
+<line x1="64" x2="560" y1="104.0" y2="104.0" class="grid"/>
+<text x="58" y="108.0" class="tick" text-anchor="end">7.5</text>
+<line x1="64" x2="560" y1="20.0" y2="20.0" class="grid"/>
+<text x="58" y="24.0" class="tick" text-anchor="end">10</text>
+<line x1="64.0" x2="64.0" y1="356" y2="360" class="axis"/>
+<text x="64.0" y="373" class="tick" text-anchor="middle">0.1×</text>
+<line x1="215.7" x2="215.7" y1="356" y2="360" class="axis"/>
+<text x="215.7" y="373" class="tick" text-anchor="middle">0.25×</text>
+<line x1="330.5" x2="330.5" y1="356" y2="360" class="axis"/>
+<text x="330.5" y="373" class="tick" text-anchor="middle">0.5×</text>
+<line x1="397.6" x2="397.6" y1="356" y2="360" class="axis"/>
+<text x="397.6" y="373" class="tick" text-anchor="middle">0.75×</text>
+<line x1="445.2" x2="445.2" y1="356" y2="360" class="axis"/>
+<text x="445.2" y="373" class="tick" text-anchor="middle">1×</text>
+<line x1="512.4" x2="512.4" y1="356" y2="360" class="axis"/>
+<text x="512.4" y="373" class="tick" text-anchor="middle">1.5×</text>
+<line x1="560.0" x2="560.0" y1="356" y2="360" class="axis"/>
+<text x="560.0" y="373" class="tick" text-anchor="middle">2×</text>
+<line x1="64" x2="560" y1="356" y2="356" class="axis"/>
+<text x="24" y="188" class="label" text-anchor="middle" transform="rotate(-90 24 188)">claw-centre error, mm (median over legs)</text>
+<text x="312" y="396" class="label" text-anchor="middle">speed, × the speed the leg was flown at (log scale)</text>
+<line x1="64" x2="560" y1="206.3" y2="206.3" class="ref"/>
+<line x1="64" x2="560" y1="306.0" y2="306.0" class="ref"/>
+<path d="M64.0,211.9 L215.7,215.3 L330.5,219.3 L397.6,221.4 L445.2,223.1 L512.4,224.4 L560.0,219.8" fill="none" stroke="var(--series-1)" stroke-width="2"  stroke-linejoin="round"/>
+<circle cx="64.0" cy="211.9" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 0.1×: 4.29 mm (median of 129 legs)</title></circle>
+<circle cx="215.7" cy="215.3" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 0.25×: 4.19 mm (median of 129 legs)</title></circle>
+<circle cx="330.5" cy="219.3" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 0.5×: 4.07 mm (median of 129 legs)</title></circle>
+<circle cx="397.6" cy="221.4" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 0.75×: 4.00 mm (median of 129 legs)</title></circle>
+<circle cx="445.2" cy="223.1" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 1×: 3.96 mm (median of 129 legs)</title></circle>
+<circle cx="512.4" cy="224.4" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 1.5×: 3.92 mm (median of 129 legs)</title></circle>
+<circle cx="560.0" cy="219.8" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 2×: 4.05 mm (median of 118 legs)</title></circle>
+<path d="M64.0,204.1 L215.7,204.0 L330.5,208.4 L397.6,207.7 L445.2,206.8 L512.4,206.0 L560.0,211.5" fill="none" stroke="var(--series-1)" stroke-width="2" stroke-dasharray="6 4" stroke-linejoin="round"/>
+<circle cx="64.0" cy="204.1" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, 0.3 s after the stop at 0.1×: 4.52 mm (median of 129 legs)</title></circle>
+<circle cx="215.7" cy="204.0" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, 0.3 s after the stop at 0.25×: 4.52 mm (median of 129 legs)</title></circle>
+<circle cx="330.5" cy="208.4" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, 0.3 s after the stop at 0.5×: 4.39 mm (median of 129 legs)</title></circle>
+<circle cx="397.6" cy="207.7" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, 0.3 s after the stop at 0.75×: 4.41 mm (median of 129 legs)</title></circle>
+<circle cx="445.2" cy="206.8" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, 0.3 s after the stop at 1×: 4.44 mm (median of 129 legs)</title></circle>
+<circle cx="512.4" cy="206.0" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, 0.3 s after the stop at 1.5×: 4.46 mm (median of 129 legs)</title></circle>
+<circle cx="560.0" cy="211.5" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, 0.3 s after the stop at 2×: 4.30 mm (median of 118 legs)</title></circle>
+<circle cx="64.0" cy="211.9" r="5" fill="var(--surface-1)" stroke="var(--series-2)" stroke-width="2" class="pt"><title>(b) compliant input, no columns, in motion RMS at 0.1×: 4.29 mm (median of 129 legs)</title></circle>
+<circle cx="215.7" cy="215.3" r="5" fill="var(--surface-1)" stroke="var(--series-2)" stroke-width="2" class="pt"><title>(b) compliant input, no columns, in motion RMS at 0.25×: 4.19 mm (median of 129 legs)</title></circle>
+<circle cx="330.5" cy="219.3" r="5" fill="var(--surface-1)" stroke="var(--series-2)" stroke-width="2" class="pt"><title>(b) compliant input, no columns, in motion RMS at 0.5×: 4.07 mm (median of 129 legs)</title></circle>
+<circle cx="397.6" cy="221.4" r="5" fill="var(--surface-1)" stroke="var(--series-2)" stroke-width="2" class="pt"><title>(b) compliant input, no columns, in motion RMS at 0.75×: 4.00 mm (median of 129 legs)</title></circle>
+<circle cx="445.2" cy="223.1" r="5" fill="var(--surface-1)" stroke="var(--series-2)" stroke-width="2" class="pt"><title>(b) compliant input, no columns, in motion RMS at 1×: 3.96 mm (median of 129 legs)</title></circle>
+<circle cx="512.4" cy="224.4" r="5" fill="var(--surface-1)" stroke="var(--series-2)" stroke-width="2" class="pt"><title>(b) compliant input, no columns, in motion RMS at 1.5×: 3.92 mm (median of 129 legs)</title></circle>
+<circle cx="560.0" cy="219.8" r="5" fill="var(--surface-1)" stroke="var(--series-2)" stroke-width="2" class="pt"><title>(b) compliant input, no columns, in motion RMS at 2×: 4.05 mm (median of 118 legs)</title></circle>
+<path d="M64.0,169.0 L215.7,170.2 L330.5,171.2 L397.6,172.1 L445.2,172.8 L512.4,174.9 L560.0,177.6" fill="none" stroke="var(--series-3)" stroke-width="2"  stroke-linejoin="round"/>
+<circle cx="64.0" cy="169.0" r="4" fill="var(--series-3)" stroke="var(--series-3)" stroke-width="2" class="pt"><title>(c) compliant, soft z ×0.7 over the last 25 mm, in motion RMS at 0.1×: 5.56 mm (median of 28 legs)</title></circle>
+<circle cx="215.7" cy="170.2" r="4" fill="var(--series-3)" stroke="var(--series-3)" stroke-width="2" class="pt"><title>(c) compliant, soft z ×0.7 over the last 25 mm, in motion RMS at 0.25×: 5.53 mm (median of 28 legs)</title></circle>
+<circle cx="330.5" cy="171.2" r="4" fill="var(--series-3)" stroke="var(--series-3)" stroke-width="2" class="pt"><title>(c) compliant, soft z ×0.7 over the last 25 mm, in motion RMS at 0.5×: 5.50 mm (median of 28 legs)</title></circle>
+<circle cx="397.6" cy="172.1" r="4" fill="var(--series-3)" stroke="var(--series-3)" stroke-width="2" class="pt"><title>(c) compliant, soft z ×0.7 over the last 25 mm, in motion RMS at 0.75×: 5.47 mm (median of 28 legs)</title></circle>
+<circle cx="445.2" cy="172.8" r="4" fill="var(--series-3)" stroke="var(--series-3)" stroke-width="2" class="pt"><title>(c) compliant, soft z ×0.7 over the last 25 mm, in motion RMS at 1×: 5.45 mm (median of 28 legs)</title></circle>
+<circle cx="512.4" cy="174.9" r="4" fill="var(--series-3)" stroke="var(--series-3)" stroke-width="2" class="pt"><title>(c) compliant, soft z ×0.7 over the last 25 mm, in motion RMS at 1.5×: 5.39 mm (median of 28 legs)</title></circle>
+<circle cx="560.0" cy="177.6" r="4" fill="var(--series-3)" stroke="var(--series-3)" stroke-width="2" class="pt"><title>(c) compliant, soft z ×0.7 over the last 25 mm, in motion RMS at 2×: 5.31 mm (median of 28 legs)</title></circle>
+<path d="M64.0,165.4 L215.7,165.6 L330.5,166.1 L397.6,166.4 L445.2,166.5 L512.4,166.6 L560.0,166.4" fill="none" stroke="var(--series-3)" stroke-width="2" stroke-dasharray="6 4" stroke-linejoin="round"/>
+<circle cx="64.0" cy="165.4" r="4" fill="var(--surface-1)" stroke="var(--series-3)" stroke-width="2" class="pt"><title>(c) compliant, soft z ×0.7 over the last 25 mm, 0.3 s after the stop at 0.1×: 5.67 mm (median of 28 legs)</title></circle>
+<circle cx="215.7" cy="165.6" r="4" fill="var(--surface-1)" stroke="var(--series-3)" stroke-width="2" class="pt"><title>(c) compliant, soft z ×0.7 over the last 25 mm, 0.3 s after the stop at 0.25×: 5.67 mm (median of 28 legs)</title></circle>
+<circle cx="330.5" cy="166.1" r="4" fill="var(--surface-1)" stroke="var(--series-3)" stroke-width="2" class="pt"><title>(c) compliant, soft z ×0.7 over the last 25 mm, 0.3 s after the stop at 0.5×: 5.65 mm (median of 28 legs)</title></circle>
+<circle cx="397.6" cy="166.4" r="4" fill="var(--surface-1)" stroke="var(--series-3)" stroke-width="2" class="pt"><title>(c) compliant, soft z ×0.7 over the last 25 mm, 0.3 s after the stop at 0.75×: 5.64 mm (median of 28 legs)</title></circle>
+<circle cx="445.2" cy="166.5" r="4" fill="var(--surface-1)" stroke="var(--series-3)" stroke-width="2" class="pt"><title>(c) compliant, soft z ×0.7 over the last 25 mm, 0.3 s after the stop at 1×: 5.64 mm (median of 28 legs)</title></circle>
+<circle cx="512.4" cy="166.6" r="4" fill="var(--surface-1)" stroke="var(--series-3)" stroke-width="2" class="pt"><title>(c) compliant, soft z ×0.7 over the last 25 mm, 0.3 s after the stop at 1.5×: 5.64 mm (median of 28 legs)</title></circle>
+<circle cx="560.0" cy="166.4" r="4" fill="var(--surface-1)" stroke="var(--series-3)" stroke-width="2" class="pt"><title>(c) compliant, soft z ×0.7 over the last 25 mm, 0.3 s after the stop at 2×: 5.64 mm (median of 28 legs)</title></circle>
+<text x="569.0" y="210.3" class="direct" fill="var(--text-primary)"><tspan fill="var(--ref)">●</tspan> real arm, in motion (RMS): 4.46 mm</text>
+<text x="569.0" y="310.0" class="direct" fill="var(--text-primary)"><tspan fill="var(--ref)">●</tspan> real arm, at the stop: 1.49 mm</text>
+<text x="569.0" y="238.3" class="direct" fill="var(--text-primary)"><tspan fill="var(--series-1)">●</tspan> (a) deployed: in motion</text>
+<text x="569.0" y="224.3" class="direct" fill="var(--text-primary)"><tspan fill="var(--series-1)">●</tspan> (a) deployed: at the stop (dashed)</text>
+<text x="569.0" y="184.4" class="direct" fill="var(--text-primary)"><tspan fill="var(--series-3)">●</tspan> (c) soft z, descents: in motion</text>
+<text x="569.0" y="170.4" class="direct" fill="var(--text-primary)"><tspan fill="var(--series-3)">●</tspan> (c) soft z, descents: at the stop (dashed)</text>
+<text x="569.0" y="251.3" class="direct" fill="var(--text-primary)"><tspan fill="var(--series-2)">●</tspan> (b) no columns: on top of (a)</text>
+</svg></div>
+
+<h2>Headline table</h2>
+<div class="tablewrap"><table class="num"><thead><tr><th>speed</th><th>(a) claw RMS in motion, mm<br><small>median / p95 over legs</small></th><th>(a) tool-site p95 in motion, mm<br><small>median / p95</small></th><th>(a) claw error 0.3 s after stop, mm<br><small>median</small></th><th>(a) worst joint p95, °<br><small>median</small></th><th>(b) exact command parity<br><small>legs passing</small></th><th>(c) tool p95 outside band, mm<br><small>median, descents</small></th><th>(c) tool p95 inside band, mm<br><small>median, descents</small></th><th>(c) within 10 % of (a) outside band<br><small>G-band, legs</small></th><th>peak joint speed<br><small>max over legs, % of rated</small></th><th>(a) legs in medians<br><small>unflagged of all</small></th></tr></thead><tbody><tr><td><b>0.1×</b></td><td>4.29 / 6.99</td><td>4.23 / 7.48</td><td>4.52</td><td>0.542</td><td>129 / 129</td><td>3.99 (a: 3.95)</td><td>5.66 (a: 4.08)</td><td>28 / 28</td><td>0.6 % (w3)</td><td>129 of 129</td></tr><tr><td><b>0.25×</b></td><td>4.19 / 6.88</td><td>4.19 / 7.41</td><td>4.52</td><td>0.541</td><td>129 / 129</td><td>3.65 (a: 3.65)</td><td>5.63 (a: 4.06)</td><td>28 / 28</td><td>1.4 % (w3)</td><td>129 of 129</td></tr><tr><td><b>0.5×</b></td><td>4.07 / 6.83</td><td>4.17 / 7.46</td><td>4.39</td><td>0.541</td><td>129 / 129</td><td>2.91 (a: 2.91)</td><td>5.59 (a: 4.03)</td><td>28 / 28</td><td>2.9 % (w3)</td><td>129 of 129</td></tr><tr><td><b>0.75×</b></td><td>4.00 / 6.75</td><td>4.15 / 8.01</td><td>4.41</td><td>0.542</td><td>129 / 129</td><td>2.41 (a: 2.41)</td><td>5.58 (a: 4.01)</td><td>28 / 28</td><td>4.3 % (w3)</td><td>129 of 129</td></tr><tr><td><b>1×</b></td><td>3.96 / 6.74</td><td>4.16 / 9.18</td><td>4.44</td><td>0.543</td><td>129 / 129</td><td>1.59 (a: 1.59)</td><td>5.56 (a: 3.99)</td><td>28 / 28</td><td>5.7 % (w3)</td><td>129 of 129</td></tr><tr><td><b>1.5×</b></td><td>3.92 / 6.67</td><td>4.38 / 11.29</td><td>4.46</td><td>0.558</td><td>129 / 129</td><td>0.72 (a: 0.72)</td><td>5.52 (a: 3.99)</td><td>28 / 28</td><td>8.6 % (w3)</td><td>129 of 129</td></tr><tr><td><b>2×</b></td><td>4.05 / 7.14</td><td>4.44 / 12.94</td><td>4.30</td><td>0.580</td><td>129 / 129</td><td>1.09 (a: 1.09)</td><td>5.44 (a: 3.99)</td><td>28 / 28</td><td>11.4 % (w3)</td><td>118 of 129</td></tr></tbody></table></div>
+
+<h2>By leg group</h2>
+<p class="muted">Same axes in every panel: (a) blue, (c) green on descents; solid = in motion (RMS), dashed = 0.3 s
+after the stop; grey dotted = the real arm's medians for that group (TCP RMS and the last-tick error, legs at 1×).</p>
+<div class="grid3"><div><svg viewBox="0 0 300 236" role="img" aria-label="park → hover" class="panel">
+<line x1="30" x2="286" y1="200.0" y2="200.0" class="grid"/>
+<text x="24" y="204.0" class="tick" text-anchor="end">0</text>
+<line x1="30" x2="286" y1="160.5" y2="160.5" class="grid"/>
+<text x="24" y="164.5" class="tick" text-anchor="end">2.5</text>
+<line x1="30" x2="286" y1="121.0" y2="121.0" class="grid"/>
+<text x="24" y="125.0" class="tick" text-anchor="end">5</text>
+<line x1="30" x2="286" y1="81.5" y2="81.5" class="grid"/>
+<text x="24" y="85.5" class="tick" text-anchor="end">7.5</text>
+<line x1="30" x2="286" y1="42.0" y2="42.0" class="grid"/>
+<text x="24" y="46.0" class="tick" text-anchor="end">10</text>
+<line x1="30.0" x2="30.0" y1="200" y2="204" class="axis"/>
+<text x="30.0" y="217" class="tick" text-anchor="middle">0.1×</text>
+<line x1="108.3" x2="108.3" y1="200" y2="204" class="axis"/>
+<text x="108.3" y="217" class="tick" text-anchor="middle">0.25×</text>
+<line x1="167.5" x2="167.5" y1="200" y2="204" class="axis"/>
+<text x="167.5" y="217" class="tick" text-anchor="middle">0.5×</text>
+<line x1="202.2" x2="202.2" y1="200" y2="204" class="axis"/>
+<line x1="226.8" x2="226.8" y1="200" y2="204" class="axis"/>
+<text x="226.8" y="217" class="tick" text-anchor="middle">1×</text>
+<line x1="261.4" x2="261.4" y1="200" y2="204" class="axis"/>
+<line x1="286.0" x2="286.0" y1="200" y2="204" class="axis"/>
+<text x="286.0" y="217" class="tick" text-anchor="middle">2×</text>
+<line x1="30" x2="286" y1="200" y2="200" class="axis"/>
+<line x1="30" x2="286" y1="125.1" y2="125.1" class="ref"/>
+<line x1="30" x2="286" y1="175.5" y2="175.5" class="ref"/>
+<text x="8" y="32" class="reflabel">real arm at 1× (dotted): RMS 4.7, stop 1.6 mm</text>
+<path d="M30.0,156.2 L108.3,157.4 L167.5,159.4 L202.2,161.3 L226.8,162.8 L261.4,155.7 L286.0,146.2" fill="none" stroke="var(--series-1)" stroke-width="2"  stroke-linejoin="round"/>
+<circle cx="30.0" cy="156.2" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 0.1×: 2.77 mm (31 of 31 legs)</title></circle>
+<circle cx="108.3" cy="157.4" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 0.25×: 2.70 mm (31 of 31 legs)</title></circle>
+<circle cx="167.5" cy="159.4" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 0.5×: 2.57 mm (31 of 31 legs)</title></circle>
+<circle cx="202.2" cy="161.3" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 0.75×: 2.45 mm (31 of 31 legs)</title></circle>
+<circle cx="226.8" cy="162.8" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 1×: 2.36 mm (31 of 31 legs)</title></circle>
+<circle cx="261.4" cy="155.7" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 1.5×: 2.80 mm (31 of 31 legs)</title></circle>
+<circle cx="286.0" cy="146.2" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 2×: 3.41 mm (29 of 31 legs; 2 flagged, left out)</title></circle>
+<path d="M30.0,156.3 L108.3,156.6 L167.5,156.8 L202.2,157.1 L226.8,157.4 L261.4,156.4 L286.0,157.2" fill="none" stroke="var(--series-1)" stroke-width="2" stroke-dasharray="6 4" stroke-linejoin="round"/>
+<circle cx="30.0" cy="156.3" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 0.1×: 2.76 mm (31 of 31 legs)</title></circle>
+<circle cx="108.3" cy="156.6" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 0.25×: 2.75 mm (31 of 31 legs)</title></circle>
+<circle cx="167.5" cy="156.8" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 0.5×: 2.73 mm (31 of 31 legs)</title></circle>
+<circle cx="202.2" cy="157.1" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 0.75×: 2.71 mm (31 of 31 legs)</title></circle>
+<circle cx="226.8" cy="157.4" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 1×: 2.70 mm (31 of 31 legs)</title></circle>
+<circle cx="261.4" cy="156.4" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 1.5×: 2.76 mm (31 of 31 legs)</title></circle>
+<circle cx="286.0" cy="157.2" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 2×: 2.71 mm (29 of 31 legs; 2 flagged, left out)</title></circle>
+<text x="8" y="16" class="ptitle">park → hover <tspan class="muted">(park_to_hover, 31 legs; mm)</tspan></text>
+</svg></div>
+<div><svg viewBox="0 0 300 236" role="img" aria-label="descent to grasp" class="panel">
+<line x1="30" x2="286" y1="200.0" y2="200.0" class="grid"/>
+<text x="24" y="204.0" class="tick" text-anchor="end">0</text>
+<line x1="30" x2="286" y1="160.5" y2="160.5" class="grid"/>
+<text x="24" y="164.5" class="tick" text-anchor="end">2.5</text>
+<line x1="30" x2="286" y1="121.0" y2="121.0" class="grid"/>
+<text x="24" y="125.0" class="tick" text-anchor="end">5</text>
+<line x1="30" x2="286" y1="81.5" y2="81.5" class="grid"/>
+<text x="24" y="85.5" class="tick" text-anchor="end">7.5</text>
+<line x1="30" x2="286" y1="42.0" y2="42.0" class="grid"/>
+<text x="24" y="46.0" class="tick" text-anchor="end">10</text>
+<line x1="30.0" x2="30.0" y1="200" y2="204" class="axis"/>
+<text x="30.0" y="217" class="tick" text-anchor="middle">0.1×</text>
+<line x1="108.3" x2="108.3" y1="200" y2="204" class="axis"/>
+<text x="108.3" y="217" class="tick" text-anchor="middle">0.25×</text>
+<line x1="167.5" x2="167.5" y1="200" y2="204" class="axis"/>
+<text x="167.5" y="217" class="tick" text-anchor="middle">0.5×</text>
+<line x1="202.2" x2="202.2" y1="200" y2="204" class="axis"/>
+<line x1="226.8" x2="226.8" y1="200" y2="204" class="axis"/>
+<text x="226.8" y="217" class="tick" text-anchor="middle">1×</text>
+<line x1="261.4" x2="261.4" y1="200" y2="204" class="axis"/>
+<line x1="286.0" x2="286.0" y1="200" y2="204" class="axis"/>
+<text x="286.0" y="217" class="tick" text-anchor="middle">2×</text>
+<line x1="30" x2="286" y1="200" y2="200" class="axis"/>
+<line x1="30" x2="286" y1="154.3" y2="154.3" class="ref"/>
+<line x1="30" x2="286" y1="181.3" y2="181.3" class="ref"/>
+<text x="8" y="32" class="reflabel">real arm at 1× (dotted): RMS 2.9, stop 1.2 mm</text>
+<path d="M30.0,135.7 L108.3,136.3 L167.5,136.9 L202.2,137.4 L226.8,137.8 L261.4,138.6 L286.0,139.4" fill="none" stroke="var(--series-1)" stroke-width="2"  stroke-linejoin="round"/>
+<circle cx="30.0" cy="135.7" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 0.1×: 4.07 mm (28 of 28 legs)</title></circle>
+<circle cx="108.3" cy="136.3" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 0.25×: 4.03 mm (28 of 28 legs)</title></circle>
+<circle cx="167.5" cy="136.9" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 0.5×: 4.00 mm (28 of 28 legs)</title></circle>
+<circle cx="202.2" cy="137.4" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 0.75×: 3.96 mm (28 of 28 legs)</title></circle>
+<circle cx="226.8" cy="137.8" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 1×: 3.94 mm (28 of 28 legs)</title></circle>
+<circle cx="261.4" cy="138.6" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 1.5×: 3.88 mm (28 of 28 legs)</title></circle>
+<circle cx="286.0" cy="139.4" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 2×: 3.84 mm (28 of 28 legs)</title></circle>
+<path d="M30.0,135.2 L108.3,135.3 L167.5,135.4 L202.2,135.6 L226.8,135.7 L261.4,135.7 L286.0,135.6" fill="none" stroke="var(--series-1)" stroke-width="2" stroke-dasharray="6 4" stroke-linejoin="round"/>
+<circle cx="30.0" cy="135.2" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 0.1×: 4.10 mm (28 of 28 legs)</title></circle>
+<circle cx="108.3" cy="135.3" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 0.25×: 4.10 mm (28 of 28 legs)</title></circle>
+<circle cx="167.5" cy="135.4" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 0.5×: 4.09 mm (28 of 28 legs)</title></circle>
+<circle cx="202.2" cy="135.6" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 0.75×: 4.08 mm (28 of 28 legs)</title></circle>
+<circle cx="226.8" cy="135.7" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 1×: 4.07 mm (28 of 28 legs)</title></circle>
+<circle cx="261.4" cy="135.7" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 1.5×: 4.07 mm (28 of 28 legs)</title></circle>
+<circle cx="286.0" cy="135.6" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 2×: 4.08 mm (28 of 28 legs)</title></circle>
+<path d="M30.0,112.1 L108.3,112.6 L167.5,113.1 L202.2,113.5 L226.8,113.9 L261.4,114.9 L286.0,116.1" fill="none" stroke="var(--series-3)" stroke-width="2"  stroke-linejoin="round"/>
+<circle cx="30.0" cy="112.1" r="4" fill="var(--series-3)" stroke="var(--series-3)" stroke-width="2" class="pt"><title>(c) compliant, soft z ×0.7 over the last 25 mm, in motion RMS at 0.1×: 5.56 mm (28 of 28 legs)</title></circle>
+<circle cx="108.3" cy="112.6" r="4" fill="var(--series-3)" stroke="var(--series-3)" stroke-width="2" class="pt"><title>(c) compliant, soft z ×0.7 over the last 25 mm, in motion RMS at 0.25×: 5.53 mm (28 of 28 legs)</title></circle>
+<circle cx="167.5" cy="113.1" r="4" fill="var(--series-3)" stroke="var(--series-3)" stroke-width="2" class="pt"><title>(c) compliant, soft z ×0.7 over the last 25 mm, in motion RMS at 0.5×: 5.50 mm (28 of 28 legs)</title></circle>
+<circle cx="202.2" cy="113.5" r="4" fill="var(--series-3)" stroke="var(--series-3)" stroke-width="2" class="pt"><title>(c) compliant, soft z ×0.7 over the last 25 mm, in motion RMS at 0.75×: 5.47 mm (28 of 28 legs)</title></circle>
+<circle cx="226.8" cy="113.9" r="4" fill="var(--series-3)" stroke="var(--series-3)" stroke-width="2" class="pt"><title>(c) compliant, soft z ×0.7 over the last 25 mm, in motion RMS at 1×: 5.45 mm (28 of 28 legs)</title></circle>
+<circle cx="261.4" cy="114.9" r="4" fill="var(--series-3)" stroke="var(--series-3)" stroke-width="2" class="pt"><title>(c) compliant, soft z ×0.7 over the last 25 mm, in motion RMS at 1.5×: 5.39 mm (28 of 28 legs)</title></circle>
+<circle cx="286.0" cy="116.1" r="4" fill="var(--series-3)" stroke="var(--series-3)" stroke-width="2" class="pt"><title>(c) compliant, soft z ×0.7 over the last 25 mm, in motion RMS at 2×: 5.31 mm (28 of 28 legs)</title></circle>
+<path d="M30.0,110.4 L108.3,110.5 L167.5,110.7 L202.2,110.9 L226.8,110.9 L261.4,110.9 L286.0,110.9" fill="none" stroke="var(--series-3)" stroke-width="2" stroke-dasharray="6 4" stroke-linejoin="round"/>
+<circle cx="30.0" cy="110.4" r="4" fill="var(--surface-1)" stroke="var(--series-3)" stroke-width="2" class="pt"><title>(c) compliant, soft z ×0.7 over the last 25 mm, at the stop at 0.1×: 5.67 mm (28 of 28 legs)</title></circle>
+<circle cx="108.3" cy="110.5" r="4" fill="var(--surface-1)" stroke="var(--series-3)" stroke-width="2" class="pt"><title>(c) compliant, soft z ×0.7 over the last 25 mm, at the stop at 0.25×: 5.67 mm (28 of 28 legs)</title></circle>
+<circle cx="167.5" cy="110.7" r="4" fill="var(--surface-1)" stroke="var(--series-3)" stroke-width="2" class="pt"><title>(c) compliant, soft z ×0.7 over the last 25 mm, at the stop at 0.5×: 5.65 mm (28 of 28 legs)</title></circle>
+<circle cx="202.2" cy="110.9" r="4" fill="var(--surface-1)" stroke="var(--series-3)" stroke-width="2" class="pt"><title>(c) compliant, soft z ×0.7 over the last 25 mm, at the stop at 0.75×: 5.64 mm (28 of 28 legs)</title></circle>
+<circle cx="226.8" cy="110.9" r="4" fill="var(--surface-1)" stroke="var(--series-3)" stroke-width="2" class="pt"><title>(c) compliant, soft z ×0.7 over the last 25 mm, at the stop at 1×: 5.64 mm (28 of 28 legs)</title></circle>
+<circle cx="261.4" cy="110.9" r="4" fill="var(--surface-1)" stroke="var(--series-3)" stroke-width="2" class="pt"><title>(c) compliant, soft z ×0.7 over the last 25 mm, at the stop at 1.5×: 5.64 mm (28 of 28 legs)</title></circle>
+<circle cx="286.0" cy="110.9" r="4" fill="var(--surface-1)" stroke="var(--series-3)" stroke-width="2" class="pt"><title>(c) compliant, soft z ×0.7 over the last 25 mm, at the stop at 2×: 5.64 mm (28 of 28 legs)</title></circle>
+<text x="8" y="16" class="ptitle">descent to grasp <tspan class="muted">(descent, 28 legs; mm)</tspan></text>
+</svg></div>
+<div><svg viewBox="0 0 300 236" role="img" aria-label="lift" class="panel">
+<line x1="30" x2="286" y1="200.0" y2="200.0" class="grid"/>
+<text x="24" y="204.0" class="tick" text-anchor="end">0</text>
+<line x1="30" x2="286" y1="160.5" y2="160.5" class="grid"/>
+<text x="24" y="164.5" class="tick" text-anchor="end">2.5</text>
+<line x1="30" x2="286" y1="121.0" y2="121.0" class="grid"/>
+<text x="24" y="125.0" class="tick" text-anchor="end">5</text>
+<line x1="30" x2="286" y1="81.5" y2="81.5" class="grid"/>
+<text x="24" y="85.5" class="tick" text-anchor="end">7.5</text>
+<line x1="30" x2="286" y1="42.0" y2="42.0" class="grid"/>
+<text x="24" y="46.0" class="tick" text-anchor="end">10</text>
+<line x1="30.0" x2="30.0" y1="200" y2="204" class="axis"/>
+<text x="30.0" y="217" class="tick" text-anchor="middle">0.1×</text>
+<line x1="108.3" x2="108.3" y1="200" y2="204" class="axis"/>
+<text x="108.3" y="217" class="tick" text-anchor="middle">0.25×</text>
+<line x1="167.5" x2="167.5" y1="200" y2="204" class="axis"/>
+<text x="167.5" y="217" class="tick" text-anchor="middle">0.5×</text>
+<line x1="202.2" x2="202.2" y1="200" y2="204" class="axis"/>
+<line x1="226.8" x2="226.8" y1="200" y2="204" class="axis"/>
+<text x="226.8" y="217" class="tick" text-anchor="middle">1×</text>
+<line x1="261.4" x2="261.4" y1="200" y2="204" class="axis"/>
+<line x1="286.0" x2="286.0" y1="200" y2="204" class="axis"/>
+<text x="286.0" y="217" class="tick" text-anchor="middle">2×</text>
+<line x1="30" x2="286" y1="200" y2="200" class="axis"/>
+<line x1="30" x2="286" y1="127.0" y2="127.0" class="ref"/>
+<line x1="30" x2="286" y1="182.3" y2="182.3" class="ref"/>
+<text x="8" y="32" class="reflabel">real arm at 1× (dotted): RMS 4.6, stop 1.1 mm</text>
+<path d="M30.0,122.4 L108.3,124.0 L167.5,126.7 L202.2,128.5 L226.8,130.3 L261.4,132.3 L286.0,126.4" fill="none" stroke="var(--series-1)" stroke-width="2"  stroke-linejoin="round"/>
+<circle cx="30.0" cy="122.4" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 0.1×: 4.91 mm (8 of 8 legs)</title></circle>
+<circle cx="108.3" cy="124.0" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 0.25×: 4.81 mm (8 of 8 legs)</title></circle>
+<circle cx="167.5" cy="126.7" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 0.5×: 4.64 mm (8 of 8 legs)</title></circle>
+<circle cx="202.2" cy="128.5" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 0.75×: 4.52 mm (8 of 8 legs)</title></circle>
+<circle cx="226.8" cy="130.3" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 1×: 4.41 mm (8 of 8 legs)</title></circle>
+<circle cx="261.4" cy="132.3" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 1.5×: 4.28 mm (8 of 8 legs)</title></circle>
+<circle cx="286.0" cy="126.4" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 2×: 4.66 mm (8 of 8 legs)</title></circle>
+<path d="M30.0,115.5 L108.3,115.3 L167.5,115.1 L202.2,114.7 L226.8,114.2 L261.4,115.7 L286.0,113.9" fill="none" stroke="var(--series-1)" stroke-width="2" stroke-dasharray="6 4" stroke-linejoin="round"/>
+<circle cx="30.0" cy="115.5" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 0.1×: 5.35 mm (8 of 8 legs)</title></circle>
+<circle cx="108.3" cy="115.3" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 0.25×: 5.36 mm (8 of 8 legs)</title></circle>
+<circle cx="167.5" cy="115.1" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 0.5×: 5.37 mm (8 of 8 legs)</title></circle>
+<circle cx="202.2" cy="114.7" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 0.75×: 5.40 mm (8 of 8 legs)</title></circle>
+<circle cx="226.8" cy="114.2" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 1×: 5.43 mm (8 of 8 legs)</title></circle>
+<circle cx="261.4" cy="115.7" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 1.5×: 5.34 mm (8 of 8 legs)</title></circle>
+<circle cx="286.0" cy="113.9" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 2×: 5.45 mm (8 of 8 legs)</title></circle>
+<text x="8" y="16" class="ptitle">lift <tspan class="muted">(lift, 8 legs; mm)</tspan></text>
+</svg></div>
+<div><svg viewBox="0 0 300 236" role="img" aria-label="retreat" class="panel">
+<line x1="30" x2="286" y1="200.0" y2="200.0" class="grid"/>
+<text x="24" y="204.0" class="tick" text-anchor="end">0</text>
+<line x1="30" x2="286" y1="160.5" y2="160.5" class="grid"/>
+<text x="24" y="164.5" class="tick" text-anchor="end">2.5</text>
+<line x1="30" x2="286" y1="121.0" y2="121.0" class="grid"/>
+<text x="24" y="125.0" class="tick" text-anchor="end">5</text>
+<line x1="30" x2="286" y1="81.5" y2="81.5" class="grid"/>
+<text x="24" y="85.5" class="tick" text-anchor="end">7.5</text>
+<line x1="30" x2="286" y1="42.0" y2="42.0" class="grid"/>
+<text x="24" y="46.0" class="tick" text-anchor="end">10</text>
+<line x1="30.0" x2="30.0" y1="200" y2="204" class="axis"/>
+<text x="30.0" y="217" class="tick" text-anchor="middle">0.1×</text>
+<line x1="108.3" x2="108.3" y1="200" y2="204" class="axis"/>
+<text x="108.3" y="217" class="tick" text-anchor="middle">0.25×</text>
+<line x1="167.5" x2="167.5" y1="200" y2="204" class="axis"/>
+<text x="167.5" y="217" class="tick" text-anchor="middle">0.5×</text>
+<line x1="202.2" x2="202.2" y1="200" y2="204" class="axis"/>
+<line x1="226.8" x2="226.8" y1="200" y2="204" class="axis"/>
+<text x="226.8" y="217" class="tick" text-anchor="middle">1×</text>
+<line x1="261.4" x2="261.4" y1="200" y2="204" class="axis"/>
+<line x1="286.0" x2="286.0" y1="200" y2="204" class="axis"/>
+<text x="286.0" y="217" class="tick" text-anchor="middle">2×</text>
+<line x1="30" x2="286" y1="200" y2="200" class="axis"/>
+<line x1="30" x2="286" y1="123.8" y2="123.8" class="ref"/>
+<line x1="30" x2="286" y1="179.4" y2="179.4" class="ref"/>
+<text x="8" y="32" class="reflabel">real arm at 1× (dotted): RMS 4.8, stop 1.3 mm</text>
+<path d="M30.0,126.8 L108.3,128.2 L167.5,130.1 L202.2,131.5 L226.8,133.5 L261.4,133.3 L286.0,130.7" fill="none" stroke="var(--series-1)" stroke-width="2"  stroke-linejoin="round"/>
+<circle cx="30.0" cy="126.8" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 0.1×: 4.63 mm (23 of 23 legs)</title></circle>
+<circle cx="108.3" cy="128.2" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 0.25×: 4.55 mm (23 of 23 legs)</title></circle>
+<circle cx="167.5" cy="130.1" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 0.5×: 4.42 mm (23 of 23 legs)</title></circle>
+<circle cx="202.2" cy="131.5" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 0.75×: 4.34 mm (23 of 23 legs)</title></circle>
+<circle cx="226.8" cy="133.5" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 1×: 4.21 mm (23 of 23 legs)</title></circle>
+<circle cx="261.4" cy="133.3" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 1.5×: 4.22 mm (23 of 23 legs)</title></circle>
+<circle cx="286.0" cy="130.7" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 2×: 4.38 mm (14 of 23 legs; 9 flagged, left out)</title></circle>
+<path d="M30.0,121.0 L108.3,120.8 L167.5,121.6 L202.2,120.3 L226.8,120.5 L261.4,121.4 L286.0,121.8" fill="none" stroke="var(--series-1)" stroke-width="2" stroke-dasharray="6 4" stroke-linejoin="round"/>
+<circle cx="30.0" cy="121.0" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 0.1×: 5.00 mm (23 of 23 legs)</title></circle>
+<circle cx="108.3" cy="120.8" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 0.25×: 5.01 mm (23 of 23 legs)</title></circle>
+<circle cx="167.5" cy="121.6" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 0.5×: 4.96 mm (23 of 23 legs)</title></circle>
+<circle cx="202.2" cy="120.3" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 0.75×: 5.04 mm (23 of 23 legs)</title></circle>
+<circle cx="226.8" cy="120.5" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 1×: 5.03 mm (23 of 23 legs)</title></circle>
+<circle cx="261.4" cy="121.4" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 1.5×: 4.97 mm (23 of 23 legs)</title></circle>
+<circle cx="286.0" cy="121.8" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 2×: 4.95 mm (14 of 23 legs; 9 flagged, left out)</title></circle>
+<text x="8" y="16" class="ptitle">retreat <tspan class="muted">(retreat, 23 legs; mm)</tspan></text>
+</svg></div>
+<div><svg viewBox="0 0 300 236" role="img" aria-label="back to park" class="panel">
+<line x1="30" x2="286" y1="200.0" y2="200.0" class="grid"/>
+<text x="24" y="204.0" class="tick" text-anchor="end">0</text>
+<line x1="30" x2="286" y1="160.5" y2="160.5" class="grid"/>
+<text x="24" y="164.5" class="tick" text-anchor="end">2.5</text>
+<line x1="30" x2="286" y1="121.0" y2="121.0" class="grid"/>
+<text x="24" y="125.0" class="tick" text-anchor="end">5</text>
+<line x1="30" x2="286" y1="81.5" y2="81.5" class="grid"/>
+<text x="24" y="85.5" class="tick" text-anchor="end">7.5</text>
+<line x1="30" x2="286" y1="42.0" y2="42.0" class="grid"/>
+<text x="24" y="46.0" class="tick" text-anchor="end">10</text>
+<line x1="30.0" x2="30.0" y1="200" y2="204" class="axis"/>
+<text x="30.0" y="217" class="tick" text-anchor="middle">0.1×</text>
+<line x1="108.3" x2="108.3" y1="200" y2="204" class="axis"/>
+<text x="108.3" y="217" class="tick" text-anchor="middle">0.25×</text>
+<line x1="167.5" x2="167.5" y1="200" y2="204" class="axis"/>
+<text x="167.5" y="217" class="tick" text-anchor="middle">0.5×</text>
+<line x1="202.2" x2="202.2" y1="200" y2="204" class="axis"/>
+<line x1="226.8" x2="226.8" y1="200" y2="204" class="axis"/>
+<text x="226.8" y="217" class="tick" text-anchor="middle">1×</text>
+<line x1="261.4" x2="261.4" y1="200" y2="204" class="axis"/>
+<line x1="286.0" x2="286.0" y1="200" y2="204" class="axis"/>
+<text x="286.0" y="217" class="tick" text-anchor="middle">2×</text>
+<line x1="30" x2="286" y1="200" y2="200" class="axis"/>
+<line x1="30" x2="286" y1="127.1" y2="127.1" class="ref"/>
+<line x1="30" x2="286" y1="170.4" y2="170.4" class="ref"/>
+<text x="8" y="32" class="reflabel">real arm at 1× (dotted): RMS 4.6, stop 1.9 mm</text>
+<path d="M30.0,156.8 L108.3,158.1 L167.5,160.2 L202.2,161.9 L226.8,162.4 L261.4,158.3 L286.0,146.3" fill="none" stroke="var(--series-1)" stroke-width="2"  stroke-linejoin="round"/>
+<circle cx="30.0" cy="156.8" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 0.1×: 2.73 mm (36 of 36 legs)</title></circle>
+<circle cx="108.3" cy="158.1" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 0.25×: 2.65 mm (36 of 36 legs)</title></circle>
+<circle cx="167.5" cy="160.2" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 0.5×: 2.52 mm (36 of 36 legs)</title></circle>
+<circle cx="202.2" cy="161.9" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 0.75×: 2.41 mm (36 of 36 legs)</title></circle>
+<circle cx="226.8" cy="162.4" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 1×: 2.38 mm (36 of 36 legs)</title></circle>
+<circle cx="261.4" cy="158.3" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 1.5×: 2.64 mm (36 of 36 legs)</title></circle>
+<circle cx="286.0" cy="146.3" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 2×: 3.40 mm (36 of 36 legs)</title></circle>
+<path d="M30.0,154.1 L108.3,154.0 L167.5,154.0 L202.2,154.3 L226.8,154.3 L261.4,154.2 L286.0,154.5" fill="none" stroke="var(--series-1)" stroke-width="2" stroke-dasharray="6 4" stroke-linejoin="round"/>
+<circle cx="30.0" cy="154.1" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 0.1×: 2.91 mm (36 of 36 legs)</title></circle>
+<circle cx="108.3" cy="154.0" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 0.25×: 2.91 mm (36 of 36 legs)</title></circle>
+<circle cx="167.5" cy="154.0" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 0.5×: 2.91 mm (36 of 36 legs)</title></circle>
+<circle cx="202.2" cy="154.3" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 0.75×: 2.90 mm (36 of 36 legs)</title></circle>
+<circle cx="226.8" cy="154.3" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 1×: 2.89 mm (36 of 36 legs)</title></circle>
+<circle cx="261.4" cy="154.2" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 1.5×: 2.90 mm (36 of 36 legs)</title></circle>
+<circle cx="286.0" cy="154.5" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 2×: 2.88 mm (36 of 36 legs)</title></circle>
+<text x="8" y="16" class="ptitle">back to park <tspan class="muted">(to_park, 36 legs; mm)</tspan></text>
+</svg></div>
+<div><svg viewBox="0 0 300 236" role="img" aria-label="drop turn" class="panel">
+<line x1="30" x2="286" y1="200.0" y2="200.0" class="grid"/>
+<text x="24" y="204.0" class="tick" text-anchor="end">0</text>
+<line x1="30" x2="286" y1="160.5" y2="160.5" class="grid"/>
+<text x="24" y="164.5" class="tick" text-anchor="end">2.5</text>
+<line x1="30" x2="286" y1="121.0" y2="121.0" class="grid"/>
+<text x="24" y="125.0" class="tick" text-anchor="end">5</text>
+<line x1="30" x2="286" y1="81.5" y2="81.5" class="grid"/>
+<text x="24" y="85.5" class="tick" text-anchor="end">7.5</text>
+<line x1="30" x2="286" y1="42.0" y2="42.0" class="grid"/>
+<text x="24" y="46.0" class="tick" text-anchor="end">10</text>
+<line x1="30.0" x2="30.0" y1="200" y2="204" class="axis"/>
+<text x="30.0" y="217" class="tick" text-anchor="middle">0.1×</text>
+<line x1="108.3" x2="108.3" y1="200" y2="204" class="axis"/>
+<text x="108.3" y="217" class="tick" text-anchor="middle">0.25×</text>
+<line x1="167.5" x2="167.5" y1="200" y2="204" class="axis"/>
+<text x="167.5" y="217" class="tick" text-anchor="middle">0.5×</text>
+<line x1="202.2" x2="202.2" y1="200" y2="204" class="axis"/>
+<line x1="226.8" x2="226.8" y1="200" y2="204" class="axis"/>
+<text x="226.8" y="217" class="tick" text-anchor="middle">1×</text>
+<line x1="261.4" x2="261.4" y1="200" y2="204" class="axis"/>
+<line x1="286.0" x2="286.0" y1="200" y2="204" class="axis"/>
+<text x="286.0" y="217" class="tick" text-anchor="middle">2×</text>
+<line x1="30" x2="286" y1="200" y2="200" class="axis"/>
+<line x1="30" x2="286" y1="162.3" y2="162.3" class="ref"/>
+<line x1="30" x2="286" y1="179.3" y2="179.3" class="ref"/>
+<text x="8" y="32" class="reflabel">real arm at 1× (dotted): RMS 2.4, stop 1.3 mm</text>
+<path d="M30.0,165.2 L108.3,165.5 L167.5,165.9 L202.2,166.3 L226.8,167.0 L261.4,168.8 L286.0,169.7" fill="none" stroke="var(--series-1)" stroke-width="2"  stroke-linejoin="round"/>
+<circle cx="30.0" cy="165.2" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 0.1×: 2.20 mm (1 of 1 legs)</title></circle>
+<circle cx="108.3" cy="165.5" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 0.25×: 2.19 mm (1 of 1 legs)</title></circle>
+<circle cx="167.5" cy="165.9" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 0.5×: 2.16 mm (1 of 1 legs)</title></circle>
+<circle cx="202.2" cy="166.3" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 0.75×: 2.13 mm (1 of 1 legs)</title></circle>
+<circle cx="226.8" cy="167.0" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 1×: 2.09 mm (1 of 1 legs)</title></circle>
+<circle cx="261.4" cy="168.8" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 1.5×: 1.98 mm (1 of 1 legs)</title></circle>
+<circle cx="286.0" cy="169.7" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 2×: 1.92 mm (1 of 1 legs)</title></circle>
+<path d="M30.0,161.9 L108.3,162.0 L167.5,162.0 L202.2,162.0 L226.8,162.5 L261.4,164.2 L286.0,165.5" fill="none" stroke="var(--series-1)" stroke-width="2" stroke-dasharray="6 4" stroke-linejoin="round"/>
+<circle cx="30.0" cy="161.9" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 0.1×: 2.41 mm (1 of 1 legs)</title></circle>
+<circle cx="108.3" cy="162.0" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 0.25×: 2.41 mm (1 of 1 legs)</title></circle>
+<circle cx="167.5" cy="162.0" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 0.5×: 2.40 mm (1 of 1 legs)</title></circle>
+<circle cx="202.2" cy="162.0" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 0.75×: 2.41 mm (1 of 1 legs)</title></circle>
+<circle cx="226.8" cy="162.5" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 1×: 2.37 mm (1 of 1 legs)</title></circle>
+<circle cx="261.4" cy="164.2" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 1.5×: 2.27 mm (1 of 1 legs)</title></circle>
+<circle cx="286.0" cy="165.5" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 2×: 2.18 mm (1 of 1 legs)</title></circle>
+<text x="8" y="16" class="ptitle">drop turn <tspan class="muted">(drop_turn, 1 legs; mm)</tspan></text>
+</svg></div>
+<div><svg viewBox="0 0 300 236" role="img" aria-label="READY transfer" class="panel">
+<line x1="30" x2="286" y1="200.0" y2="200.0" class="grid"/>
+<text x="24" y="204.0" class="tick" text-anchor="end">0</text>
+<line x1="30" x2="286" y1="160.5" y2="160.5" class="grid"/>
+<text x="24" y="164.5" class="tick" text-anchor="end">2.5</text>
+<line x1="30" x2="286" y1="121.0" y2="121.0" class="grid"/>
+<text x="24" y="125.0" class="tick" text-anchor="end">5</text>
+<line x1="30" x2="286" y1="81.5" y2="81.5" class="grid"/>
+<text x="24" y="85.5" class="tick" text-anchor="end">7.5</text>
+<line x1="30" x2="286" y1="42.0" y2="42.0" class="grid"/>
+<text x="24" y="46.0" class="tick" text-anchor="end">10</text>
+<line x1="30.0" x2="30.0" y1="200" y2="204" class="axis"/>
+<text x="30.0" y="217" class="tick" text-anchor="middle">0.1×</text>
+<line x1="108.3" x2="108.3" y1="200" y2="204" class="axis"/>
+<text x="108.3" y="217" class="tick" text-anchor="middle">0.25×</text>
+<line x1="167.5" x2="167.5" y1="200" y2="204" class="axis"/>
+<text x="167.5" y="217" class="tick" text-anchor="middle">0.5×</text>
+<line x1="202.2" x2="202.2" y1="200" y2="204" class="axis"/>
+<line x1="226.8" x2="226.8" y1="200" y2="204" class="axis"/>
+<text x="226.8" y="217" class="tick" text-anchor="middle">1×</text>
+<line x1="261.4" x2="261.4" y1="200" y2="204" class="axis"/>
+<line x1="286.0" x2="286.0" y1="200" y2="204" class="axis"/>
+<text x="286.0" y="217" class="tick" text-anchor="middle">2×</text>
+<line x1="30" x2="286" y1="200" y2="200" class="axis"/>
+<line x1="30" x2="286" y1="147.8" y2="147.8" class="ref"/>
+<line x1="30" x2="286" y1="186.5" y2="186.5" class="ref"/>
+<text x="8" y="32" class="reflabel">real arm at 1× (dotted): RMS 3.3, stop 0.9 mm</text>
+<path d="M30.0,161.4 L108.3,162.4 L167.5,164.0 L202.2,165.5 L226.8,166.9 L261.4,169.6 L286.0,171.8" fill="none" stroke="var(--series-1)" stroke-width="2"  stroke-linejoin="round"/>
+<circle cx="30.0" cy="161.4" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 0.1×: 2.44 mm (2 of 2 legs)</title></circle>
+<circle cx="108.3" cy="162.4" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 0.25×: 2.38 mm (2 of 2 legs)</title></circle>
+<circle cx="167.5" cy="164.0" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 0.5×: 2.28 mm (2 of 2 legs)</title></circle>
+<circle cx="202.2" cy="165.5" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 0.75×: 2.19 mm (2 of 2 legs)</title></circle>
+<circle cx="226.8" cy="166.9" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 1×: 2.10 mm (2 of 2 legs)</title></circle>
+<circle cx="261.4" cy="169.6" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 1.5×: 1.93 mm (2 of 2 legs)</title></circle>
+<circle cx="286.0" cy="171.8" r="4" fill="var(--series-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, in motion RMS at 2×: 1.78 mm (2 of 2 legs)</title></circle>
+<path d="M30.0,155.9 L108.3,156.1 L167.5,156.2 L202.2,156.1 L226.8,156.0 L261.4,156.1 L286.0,156.2" fill="none" stroke="var(--series-1)" stroke-width="2" stroke-dasharray="6 4" stroke-linejoin="round"/>
+<circle cx="30.0" cy="155.9" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 0.1×: 2.79 mm (2 of 2 legs)</title></circle>
+<circle cx="108.3" cy="156.1" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 0.25×: 2.78 mm (2 of 2 legs)</title></circle>
+<circle cx="167.5" cy="156.2" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 0.5×: 2.78 mm (2 of 2 legs)</title></circle>
+<circle cx="202.2" cy="156.1" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 0.75×: 2.78 mm (2 of 2 legs)</title></circle>
+<circle cx="226.8" cy="156.0" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 1×: 2.78 mm (2 of 2 legs)</title></circle>
+<circle cx="261.4" cy="156.1" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 1.5×: 2.78 mm (2 of 2 legs)</title></circle>
+<circle cx="286.0" cy="156.2" r="4" fill="var(--surface-1)" stroke="var(--series-1)" stroke-width="2" class="pt"><title>(a) deployed trajectory controller, at the stop at 2×: 2.78 mm (2 of 2 legs)</title></circle>
+<text x="8" y="16" class="ptitle">READY transfer <tspan class="muted">(ready_transfer, 2 legs; mm)</tspan></text>
+</svg></div></div>
+
+<h2>G-parity: the compliant input with no columns commands exactly what the plain leg does</h2>
+<p><b>903 of 903</b> leg × speed pairs: every ServoCommand field (position,
+velocity, feed-forward, stiffness, damping, max effort) equal at every host tick (<code>command_mismatch_ticks</code> = 0).
+Per speed: 0.1× 129/129, 0.25× 129/129, 0.5× 129/129, 0.75× 129/129, 1× 129/129, 1.5× 129/129, 2× 129/129.</p>
+
+<h2>G-track: the twin beside the real arm at 1×</h2>
+<div class="tablewrap"><table class="num"><thead><tr><th>legs</th><th>n</th><th>twin (a) claw RMS in motion, mm</th><th>real arm TCP RMS, mm</th><th>twin (a) claw error 0.3 s after stop, mm</th><th>real arm TCP error at the last tick, mm</th></tr></thead><tbody><tr><td>all replayed</td><td>129</td><td>3.96</td><td>4.46</td><td>4.44</td><td>1.49</td></tr><tr><td>park → hover <small class='muted'>(park_to_hover)</small></td><td>31</td><td>2.36</td><td>4.74</td><td>2.70</td><td>1.55</td></tr><tr><td>descent to grasp <small class='muted'>(descent)</small></td><td>28</td><td>3.94</td><td>2.89</td><td>4.07</td><td>1.18</td></tr><tr><td>lift <small class='muted'>(lift)</small></td><td>8</td><td>4.41</td><td>4.62</td><td>5.43</td><td>1.12</td></tr><tr><td>retreat <small class='muted'>(retreat)</small></td><td>23</td><td>4.21</td><td>4.82</td><td>5.03</td><td>1.30</td></tr><tr><td>back to park <small class='muted'>(to_park)</small></td><td>36</td><td>2.38</td><td>4.61</td><td>2.89</td><td>1.87</td></tr><tr><td>drop turn <small class='muted'>(drop_turn)</small></td><td>1</td><td>2.09</td><td>2.38</td><td>2.37</td><td>1.31</td></tr><tr><td>READY transfer <small class='muted'>(ready_transfer)</small></td><td>2</td><td>2.10</td><td>3.30</td><td>2.78</td><td>0.86</td></tr></tbody></table></div>
+<p class="muted">Not the same ruler, so read it as a comparison: the real numbers are the claw TCP through
+<code>full_arm_pan.fk</code> against the command as sent, over the whole leg including its settle, ending at the last
+logged tick; the twin's are the same claw point (bench tool site + a fitted 86.7 mm hand offset) in motion and 0.3 s
+after the end. Real arm on all 129 legs: 4.46 mm RMS, 1.49 mm at the end.</p>
+
+<h2>G-band: soft z over the last 25 mm of the descents</h2>
+<div class="tablewrap"><table class="num"><thead><tr><th>speed</th><th>G-band passed<br><small>(c) outside-band p95 ≤ 1.10 × (a)'s</small></th><th>worst (c)/(a) ratio</th><th>(a) inside band p95, mm</th><th>(c) inside band p95, mm</th><th>(a) rests above plan, mm</th><th>(c) rests above plan, mm</th></tr></thead><tbody><tr><td>0.1×</td><td>28 / 28</td><td>1.018</td><td>4.08</td><td>5.66</td><td>3.08</td><td>4.28</td></tr><tr><td>0.25×</td><td>28 / 28</td><td>1.000</td><td>4.06</td><td>5.63</td><td>3.08</td><td>4.28</td></tr><tr><td>0.5×</td><td>28 / 28</td><td>1.000</td><td>4.03</td><td>5.59</td><td>3.07</td><td>4.28</td></tr><tr><td>0.75×</td><td>28 / 28</td><td>1.000</td><td>4.01</td><td>5.58</td><td>3.07</td><td>4.28</td></tr><tr><td>1×</td><td>28 / 28</td><td>1.000</td><td>3.99</td><td>5.56</td><td>3.07</td><td>4.28</td></tr><tr><td>1.5×</td><td>28 / 28</td><td>1.000</td><td>3.99</td><td>5.52</td><td>3.07</td><td>4.28</td></tr><tr><td>2×</td><td>28 / 28</td><td>1.000</td><td>3.99</td><td>5.44</td><td>3.13</td><td>4.27</td></tr></tbody></table></div>
+<p class="muted">Free space (no belt): the band changes only the stiffness of the lever-rule joints, so inside it
+(c) sags further from its reference and rests higher above the planned end than (a).</p>
+
+<h2>Peak joint speed as % of rated, per speed</h2>
+<p class="muted">Each joint's peak |Δq/Δt| over consecutive command samples (the dataset's rule) × the speed factor,
+÷ rated (1920 °/s j1, j2, c1; 1896 °/s w1-w3). Median / max over the 129 legs.</p>
+<div class="tablewrap"><table class="num"><thead><tr><th>speed</th><th>j1<br><small>median / max %</small></th><th>j2<br><small>median / max %</small></th><th>c1<br><small>median / max %</small></th><th>w1<br><small>median / max %</small></th><th>w2<br><small>median / max %</small></th><th>w3<br><small>median / max %</small></th></tr></thead><tbody><tr><td><b>0.1×</b></td><td>0.03 / 0.2</td><td>0.20 / 0.4</td><td>0.05 / 0.4</td><td>0.17 / 0.3</td><td>0.05 / 0.2</td><td>0.02 / 0.6</td></tr><tr><td><b>0.25×</b></td><td>0.07 / 0.6</td><td>0.51 / 1.1</td><td>0.13 / 1.0</td><td>0.43 / 0.8</td><td>0.13 / 0.4</td><td>0.05 / 1.4</td></tr><tr><td><b>0.5×</b></td><td>0.14 / 1.2</td><td>1.02 / 2.2</td><td>0.27 / 2.1</td><td>0.86 / 1.5</td><td>0.26 / 0.9</td><td>0.10 / 2.9</td></tr><tr><td><b>0.75×</b></td><td>0.21 / 1.8</td><td>1.53 / 3.4</td><td>0.40 / 3.1</td><td>1.28 / 2.3</td><td>0.39 / 1.3</td><td>0.14 / 4.3</td></tr><tr><td><b>1×</b></td><td>0.28 / 2.4</td><td>2.04 / 4.5</td><td>0.53 / 4.2</td><td>1.71 / 3.0</td><td>0.52 / 1.7</td><td>0.19 / 5.7</td></tr><tr><td><b>1.5×</b></td><td>0.42 / 3.5</td><td>3.06 / 6.7</td><td>0.80 / 6.3</td><td>2.57 / 4.5</td><td>0.79 / 2.6</td><td>0.29 / 8.6</td></tr><tr><td><b>2×</b></td><td>0.56 / 4.7</td><td>4.08 / 9.0</td><td>1.06 / 8.3</td><td>3.42 / 6.0</td><td>1.05 / 3.5</td><td>0.38 / 11.4</td></tr></tbody></table></div>
+
+<h2>What saturated or was too short</h2>
+<div class="tablewrap"><table class=""><thead><tr><th>speed</th><th>controller</th><th>saturated<br><small>&gt; 5 % of the leg at a torque cap</small></th><th>saturated legs by group</th><th>drive most at its cap</th><th>too short<br><small>&lt; 10 ticks</small></th><th>too-short legs by group</th><th>diverged</th></tr></thead><tbody><tr><td>0.1×</td><td>(a) deployed trajectory controller</td><td>0 of 129</td><td>—</td><td>—</td><td>0</td><td>—</td><td>0</td></tr><tr><td>0.1×</td><td>(b) compliant input, no columns</td><td>0 of 129</td><td>—</td><td>—</td><td>0</td><td>—</td><td>0</td></tr><tr><td>0.1×</td><td>(c) compliant, soft z ×0.7 over the last 25 mm</td><td>0 of 28</td><td>—</td><td>—</td><td>0</td><td>—</td><td>0</td></tr><tr><td>0.25×</td><td>(a) deployed trajectory controller</td><td>0 of 129</td><td>—</td><td>—</td><td>0</td><td>—</td><td>0</td></tr><tr><td>0.25×</td><td>(b) compliant input, no columns</td><td>0 of 129</td><td>—</td><td>—</td><td>0</td><td>—</td><td>0</td></tr><tr><td>0.25×</td><td>(c) compliant, soft z ×0.7 over the last 25 mm</td><td>0 of 28</td><td>—</td><td>—</td><td>0</td><td>—</td><td>0</td></tr><tr><td>0.5×</td><td>(a) deployed trajectory controller</td><td>0 of 129</td><td>—</td><td>—</td><td>0</td><td>—</td><td>0</td></tr><tr><td>0.5×</td><td>(b) compliant input, no columns</td><td>0 of 129</td><td>—</td><td>—</td><td>0</td><td>—</td><td>0</td></tr><tr><td>0.5×</td><td>(c) compliant, soft z ×0.7 over the last 25 mm</td><td>0 of 28</td><td>—</td><td>—</td><td>0</td><td>—</td><td>0</td></tr><tr><td>0.75×</td><td>(a) deployed trajectory controller</td><td>0 of 129</td><td>—</td><td>—</td><td>0</td><td>—</td><td>0</td></tr><tr><td>0.75×</td><td>(b) compliant input, no columns</td><td>0 of 129</td><td>—</td><td>—</td><td>0</td><td>—</td><td>0</td></tr><tr><td>0.75×</td><td>(c) compliant, soft z ×0.7 over the last 25 mm</td><td>0 of 28</td><td>—</td><td>—</td><td>0</td><td>—</td><td>0</td></tr><tr><td>1×</td><td>(a) deployed trajectory controller</td><td>0 of 129</td><td>—</td><td>—</td><td>0</td><td>—</td><td>0</td></tr><tr><td>1×</td><td>(b) compliant input, no columns</td><td>0 of 129</td><td>—</td><td>—</td><td>0</td><td>—</td><td>0</td></tr><tr><td>1×</td><td>(c) compliant, soft z ×0.7 over the last 25 mm</td><td>0 of 28</td><td>—</td><td>—</td><td>0</td><td>—</td><td>0</td></tr><tr><td>1.5×</td><td>(a) deployed trajectory controller</td><td>0 of 129</td><td>—</td><td>—</td><td>0</td><td>—</td><td>0</td></tr><tr><td>1.5×</td><td>(b) compliant input, no columns</td><td>0 of 129</td><td>—</td><td>—</td><td>0</td><td>—</td><td>0</td></tr><tr><td>1.5×</td><td>(c) compliant, soft z ×0.7 over the last 25 mm</td><td>0 of 28</td><td>—</td><td>—</td><td>0</td><td>—</td><td>0</td></tr><tr><td>2×</td><td>(a) deployed trajectory controller</td><td>11 of 129</td><td>retreat 9, park → hover 2</td><td>w1 11</td><td>0</td><td>—</td><td>0</td></tr><tr><td>2×</td><td>(b) compliant input, no columns</td><td>11 of 129</td><td>retreat 9, park → hover 2</td><td>w1 11</td><td>0</td><td>—</td><td>0</td></tr><tr><td>2×</td><td>(c) compliant, soft z ×0.7 over the last 25 mm</td><td>0 of 28</td><td>—</td><td>—</td><td>0</td><td>—</td><td>0</td></tr></tbody></table></div>
+
+<h2>What was run</h2>
+<ul>
+<li><b>Legs:</b> 129 of 129 (park → hover 31, descent to grasp 28, lift 8, retreat 23, back to park 36, drop turn 1, READY transfer 2); dropped: none: every leg converted and replayed.
+Source: the four named runs of <code>/archive/datasets/three_gates/pick_leg_tracking_1202/part1_real_legs.json</code>;
+commands read from each run folder (as-sent J2, C1; J1 target; wrist command through the run's homed map) and converted
+to the bench (j2 = J2 − 90°, c1 = C1 − 137.4586°).</li>
+<li><b>Controllers:</b> all through <code>LayoutController</code> with the calibrated bus-delay lookahead (5.75, 12.5,
+12.75, 5.25, 5.5, 5.5 ms), deployed board gains, 50 Hz host, seed 0, the leg + 0.5 s.</li>
+<li><b>Flags:</b> saturated = a drive at its torque cap for more than 5 % of the leg; too short = fewer than 10 host
+ticks; both kept in the ledger and out of the medians.</li>
+<li><b>Failed groups:</b> 0.</li>
+<li>Definition: <code>docs/real_leg_sweep.md</code> (frozen before the run). Ledger:
+<code>results/real_leg_sweep/results.json</code>. Rows stream: <code>results/real_leg_sweep/runs/20261202T233133Z/rows.full.jsonl</code>
+(git-ignored). Run on <code>vm</code>, 2 workers, Python 3.13.18,
+13.9 min wall.</li>
+</ul>
+</main></body></html>
