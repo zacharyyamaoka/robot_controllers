@@ -11,7 +11,7 @@ Pinned here:
 - bit-equal to `predicted_state` over 200 times, in every state the controller can be in: running, a timed pending
   switch, a pending start on the next tick, aborted (the hold), and a blended switch in progress;
 - unchanged after the controller moves on: later ticks and submits change the controller, never a prediction taken
-  before them;
+  before them; nor do a cancel of the pending switch or an abort (each step checked on its own);
 - it is a value: frozen, and it changes nothing when asked.
 """
 
@@ -122,6 +122,38 @@ def test_a_prediction_does_not_change_when_the_controller_moves_on(state):
     run(controller, 3)
     assert answers(controller.predicted_state, times) != before, "the controller moved on: the check can fail"
     assert answers(prediction.predicted_state, times) == before
+
+
+def test_a_prediction_does_not_change_when_the_controller_is_ticked_submitted_to_cancelled_and_aborted():
+    """The dispatcher's condition for holding the live controller's pending, sampler and fade objects (STAGE_1_SPLIT
+    addendum, 2026-12-02 14:00): they are never changed after they are built. So take a prediction, then put the
+    controller through every call that replaces what `predicted_state` reads, and ask the prediction after EACH one:
+    a tick, a submit that replaces the pending switch, a cancel of it, an abort (the hold), and the from-rest submit
+    after the abort. Every answer is the one taken before, bit for bit."""
+    controller = jtc(cruise(speed=0.4), path_tolerance_rad=1.0)
+    run(controller, 17)
+    assert controller.submit(cruise(speed=-0.2, start=0.3), at_s=0.6, name="next").accepted  # a timed pending switch
+    prediction = controller.prediction()
+    times = probe_times(controller.clock_s)
+    before = answers(prediction.predicted_state, times)
+    after_each = {}
+    run(controller, 3)
+    after_each["tick"] = answers(prediction.predicted_state, times)
+    replacing = controller.submit(cruise(speed=0.1, start=0.2), at_s=controller.clock_s + 0.3, name="replacing")
+    assert replacing.accepted and replacing.replaced == "next"
+    after_each["submit"] = answers(prediction.predicted_state, times)
+    assert controller.cancel_pending() and controller.pending is None
+    after_each["cancel"] = answers(prediction.predicted_state, times)
+    run(controller, 1, state=measured((5.0, 0.2)))  # far off the path: the controller holds where the arm was
+    assert controller.status == "aborted"
+    after_each["abort"] = answers(prediction.predicted_state, times)
+    held = float(controller.predicted_state(controller.clock_s)[0][0])
+    assert controller.submit(cruise(speed=0.1, start=held), name="recover").accepted  # the one form after an abort
+    run(controller, 2)
+    after_each["submit_after_abort"] = answers(prediction.predicted_state, times)
+    assert answers(controller.predicted_state, times) != before, "the controller moved on: the check can fail"
+    for step, answered in after_each.items():
+        assert answered == before, f"the prediction changed after the {step}"
 
 
 def test_a_prediction_is_a_frozen_value_whose_one_public_name_is_predicted_state_and_asking_changes_nothing():
