@@ -32,6 +32,11 @@ Config switches, all off by default: `continuity_tol_rad` / `continuity_tol_rad_
 controller will be commanding at `at_s`), `start_tolerance_rad` (refuse a start that is off the measured state) and
 `blend_s` (cross-fade into the new trajectory). Details: `docs/CONTRACT.md`, amendment 8.
 
+A submit can also carry its own path tolerance per phase, as ros2_control's per-goal path tolerance:
+`submit(grasp, path_tolerance=[ToleranceWindow(start_s=1.2, end_s=1.8, tolerance_rad=None)])` (from
+`robot_controllers.controllers.joint_trajectory`) checks nothing during the grasp and the config's `path_tolerance_rad`
+elsewhere, on the submitted trajectory's own clock; a window may tighten a phase too.
+
 A trajectory can also carry its own stiffness, damping and torque cap per sample: a robot_msgs
 `CompliantJointTrajectory`. `compliant_trajectory_controller` is the joint trajectory controller's law on its plain
 path (`nominal()`), with those columns in every command; a plain trajectory gets the JTC's commands exactly.
