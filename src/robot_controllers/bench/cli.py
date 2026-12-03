@@ -6,6 +6,7 @@
                               [--seeds 0] [--workers N]
     robot-controllers study [--arm planar_arm|ur5e ...] [--dimension rate|speed|... ...] [--workers N]
     robot-controllers touch [--workers 2] [--subset] [--out PATH] [--no-sidecar]
+    robot-controllers legsweep [--stage middle|full|both] [--workers 2] [--leg-file PATH] [--run-id ID]
     robot-controllers calibrate [--arm planar_arm] [--target calibration] [--rate 100] [--method xcorr|sweep]
                                 [--bus-ms 2 8] [--jitter-ms 0] [--nominal-ms 5.5] [--tolerance-ms 2] [--json]
     robot-controllers grade [--arm A ...] [--config P4s ...] [--workers 2] [--fresh] [--no-wait] [--requests]
@@ -65,6 +66,20 @@ def main(argv: list[str] | None = None) -> int:
                        "reactions, every controller) and four sweep groups")
     touch.add_argument("--out", help="ledger path (default results/touch/results.json; --subset: results.subset.json)")
     touch.add_argument("--no-sidecar", action="store_true", help="do not write the trace sidecar")
+
+    legsweep = sub.add_parser(
+        "legsweep",
+        help="the real-leg speed sweep (docs/real_leg_sweep.md): the pick loop's real legs at 0.1-2x their flown "
+        "speed -> results/real_leg_sweep/results.json (middle rung: results.middle.json)",
+    )
+    legsweep.add_argument("--stage", choices=("middle", "full", "both"), default="both",
+                          help="middle = 5 legs x 0.1, 1, 2; full = every leg x 7 fractions; both = middle then full")
+    legsweep.add_argument("--workers", type=int, default=2, help="processes (at most 2)")
+    legsweep.add_argument("--leg-file", help="the legs (default data/real_leg_sweep/real_legs_1202.npz)")
+    legsweep.add_argument("--run-id", help="reuse a run id (resumes its row streams)")
+    legsweep.add_argument("--out-dir", help="ledger directory (default results/real_leg_sweep)")
+    legsweep.add_argument("--export-legs", action="store_true",
+                          help="(needs /archive) re-cut the leg file from the run folders and exit")
 
     calibrate = sub.add_parser(
         "calibrate",
@@ -129,6 +144,8 @@ def main(argv: list[str] | None = None) -> int:
         return _calibrate(args)
     if args.command == "touch":
         return _touch(args)
+    if args.command == "legsweep":
+        return _legsweep(args)
     if args.command == "grade":
         return _grade(args)
     if args.command == "recommend":
@@ -186,6 +203,50 @@ def main(argv: list[str] | None = None) -> int:
         path = write_results(document)
         recommendation = document["summary"].get("recommendation") or {}
         print(f"{box.name}: wrote {path}; recommendation: {recommendation.get('controller')} - {recommendation.get('why')}")
+    return 0
+
+
+def _legsweep(args: argparse.Namespace) -> int:
+    """`robot-controllers legsweep`: replay the real legs at each speed fraction, stream rows, write the ledger(s).
+    Reads only the repo's leg file (no /archive, no /home paths) unless --export-legs."""
+    import json
+    import time
+    from pathlib import Path
+
+    from robot_controllers.bench import real_leg_sweep as study
+
+    if args.export_legs:
+        print(study.export_leg_file(Path(args.leg_file) if args.leg_file else study.LEG_FILE))
+        return 0
+    if args.workers > 2:
+        print("legsweep: --workers is at most 2", file=sys.stderr)
+        return 2
+    leg_file = Path(args.leg_file) if args.leg_file else study.LEG_FILE
+    run_id = args.run_id or time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    out_dir = Path(args.out_dir) if args.out_dir else study.RESULTS_DIR
+    legs, dropped, total = study.read_leg_file(leg_file)
+    stages = ("middle", "full") if args.stage == "both" else (args.stage,)
+    for stage in stages:
+        chosen = study.middle_legs(legs) if stage == "middle" else legs
+        fractions = study.MIDDLE_FRACTIONS if stage == "middle" else study.FRACTIONS
+        tasks = [(leg.leg_id, f) for leg in chosen for f in fractions]
+        episodes = sum(len(study.runs_for(leg)) * len(fractions) for leg in chosen)
+        stream = out_dir / "runs" / run_id / f"rows.{stage}.jsonl"
+        print(f"legsweep {run_id} {stage}: {len(legs)} of {total} legs in the file; {len(tasks)} groups, {episodes} "
+              f"episodes -> {stream}", flush=True)
+        started = time.time()
+        study.run_study(tasks, stream, workers=args.workers, leg_file=leg_file)
+        wall = time.time() - started
+        path = out_dir / ("results.middle.json" if stage == "middle" else "results.json")
+        ledger = study.build_ledger(stream, run_id=run_id, wall_s=round(wall, 1), dropped=dropped, legs=legs,
+                                    total=total, extra={"workers": args.workers, "stage": stage,
+                                                        "leg_file": str(leg_file.relative_to(study.REPO_ROOT))
+                                                        if leg_file.is_relative_to(study.REPO_ROOT) else str(leg_file),
+                                                        **study.provenance()})
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(ledger, separators=(",", ":")))
+        print(f"wrote {path} ({path.stat().st_size / 1e6:.2f} MB), {ledger['generated']['episodes']} episodes in "
+              f"{wall:.0f} s; parity {ledger['summary']['g_parity']['all']}", flush=True)
     return 0
 
 
