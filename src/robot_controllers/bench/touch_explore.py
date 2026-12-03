@@ -672,7 +672,7 @@ def summarize(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
                     "torque_rate_rms_nm_s": worst("torque_rate_rms_nm_s"),
                     "press_over_fmax_n": worst("press_over_fmax_n"),
                 }
-        g1 = [all(g["passed"] for g in r["gates"] if g["why"].startswith("G1:")) for r in mine if r["scene"] == "free"]
+        g1 = [all(g["passed"] for g in r["gates"] if (g.get("gate") or str(g.get("why", "")).split(":")[0]) == "G1") for r in mine if r["scene"] == "free"]
         per["g1_passed"] = f"{sum(g1)}/{len(g1)}"
         out["variants"]["|".join((controller, ff, profile))] = per
     return out
@@ -800,7 +800,12 @@ def ledger(out: Path, *, wall_s: float | None = None, workers: int | None = None
     judge_rows(rows)
     for row in rows:
         row["metrics"] = touch._rounded(row["metrics"], LEDGER_DIGITS)
-        row["gates"] = touch._rounded(row["gates"], LEDGER_DIGITS)
+        # WHY compact: the ledger must stay under 2 MB; each gate's sentence is in definition.gate_sentences once
+        row["gates"] = [{"gate": str(g["why"]).split(":")[0], "metric": g["metric"], "op": g["op"],
+                         "value": g["value"], "measured": g["measured"], "passed": g["passed"],
+                         **({"note": g["note"]} if g.get("note") else {})}
+                        for g in touch._rounded(row["gates"], LEDGER_DIGITS)]
+        row["events"] = touch._rounded(row["events"], 4)
         for name in ("touch_t", "planned_contact_t"):
             if isinstance(row.get(name), float):
                 row[name] = float(f"{row[name]:.{LEDGER_DIGITS}g}")
@@ -819,7 +824,8 @@ def ledger(out: Path, *, wall_s: float | None = None, workers: int | None = None
             "episode_wall_s_sum": round(sum(float(r.get("wall_s", 0.0)) for r in rows), 1),
             "wall_s": wall_s,
         },
-        "definition": definition(),
+        "definition": {**definition(), "gate_sentences": sorted({g.why for g in (*touch.G2, touch.G2B, *touch.G3)}
+                                                                 | {touch.g1_gate(1.0).why, touch.g1b_gate(1.0).why})},
         "rows": rows,
         "summary": touch._rounded(summarize(rows), LEDGER_DIGITS),
     }
