@@ -26,7 +26,7 @@ import math
 from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Literal, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 import numpy as np
 from robot_msgs.control import ServoCommand
@@ -174,6 +174,57 @@ class _Window(NamedTuple):
     tolerance: np.ndarray | None
 
 
+@dataclass(frozen=True)
+class DwellExit:
+    """A rest in one submitted trajectory that may end early: while the controller's clock is in `start_s <= t < end_s`
+    (the submitted trajectory's own clock, as `ToleranceWindow`) and `condition` holds on the signals the tick is given,
+    the clock jumps to `end_s`. `condition` is robot_msgs' `SignalCondition` (data: signal, op, threshold), e.g. a
+    gripper's "closed on something for 40 ms". The trajectory must stand still across the window (`submit` refuses one
+    over motion, `bad_dwell_exit`), so the jump moves no joint.
+
+    WHY (Zach, 2026-12-03, pick20 behaviour trees: "open and close the claw as fast as possible"): a close planned as a
+    fixed wait waits out its worst case on every grasp; ended on the gripper's own object-detected signal it lasts as
+    long as that grasp needs. Prior art: UR's "Move until" and KUKA's interrupt on an input (a guarded wait)."""
+
+    start_s: float
+    end_s: float
+    condition: Any
+
+
+class _Exit(NamedTuple):
+    start_s: float
+    end_s: float
+    condition: Any
+
+
+def _resolve_exits(exits: object, trajectory: JointTrajectory, *, still_tol: float = 1e-9) -> tuple[_Exit, ...]:
+    """`DwellExit`s checked against `trajectory`: finite times inside it, end after start, a condition with `holds`, and
+    the trajectory still across the window. ValueError naming the bad one. None or empty = ()."""
+    if exits is None:
+        return ()
+    if isinstance(exits, DwellExit) or not isinstance(exits, Sequence) or isinstance(exits, str):
+        raise ValueError(f"dwell_exits must be a sequence of DwellExit, got {type(exits).__name__}")
+    times = np.asarray(trajectory.t, dtype=float) - float(trajectory.t[0])
+    positions = np.asarray(trajectory.positions, dtype=float)
+    resolved = []
+    for index, exit_ in enumerate(exits):
+        field = f"dwell_exits[{index}]"
+        if not isinstance(exit_, DwellExit):
+            raise ValueError(f"{field} is a {type(exit_).__name__}, not a DwellExit")
+        start, end = float(exit_.start_s), float(exit_.end_s)
+        if not (math.isfinite(start) and math.isfinite(end) and 0.0 <= start < end <= times[-1] + 1e-9):
+            raise ValueError(f"{field} must lie inside the trajectory with start_s < end_s, got [{start!r}, {end!r})")
+        if not callable(getattr(exit_.condition, "holds", None)):
+            raise ValueError(f"{field}.condition has no holds(signals): give a robot_msgs SignalCondition")
+        inside = (times >= start - 1e-9) & (times <= end + 1e-9)
+        span = positions[inside]
+        if span.size and float(np.max(np.abs(span - span[0]))) > still_tol:
+            raise ValueError(f"{field} covers motion (a joint moves {float(np.max(np.abs(span - span[0]))):.3g} in it): "
+                             "a dwell exit may only skip a rest")
+        resolved.append(_Exit(start, end, exit_.condition))
+    return tuple(resolved)
+
+
 def _resolve_windows(windows: object, joint_names: tuple[str, ...]) -> tuple[_Window, ...]:
     """`ToleranceWindow`s as `_Window`s for these joints; ValueError naming the bad one. None or empty = ()."""
     if windows is None:
@@ -219,6 +270,7 @@ class _TrajectoryStreamer:
     # The active trajectory's tolerance windows (`ToleranceWindow`, checked); () = the config's tolerance throughout.
     # Only JointTrajectoryController sets them; every load clears them.
     _windows: tuple[_Window, ...] = ()
+    _exits: tuple[_Exit, ...] = ()
 
     def __init__(
         self,
@@ -254,6 +306,7 @@ class _TrajectoryStreamer:
         self._hold: ServoCommand | None = None
         self._fade = None  # a load is a hard switch: nothing of the trajectory before it is faded out
         self._windows = ()  # windows belong to the trajectory they were submitted with
+        self._exits = ()  # and so do dwell exits
         self.status = "running"
         self.message = ""
 
@@ -347,10 +400,11 @@ RefusalReason = Literal[
     "aborted",
     "bad_trajectory",
     "bad_tolerance",
+    "bad_dwell_exit",
 ]
 """Why `submit` refused a trajectory: a closed set, so the layer above can branch on it."""
 
-TrajectoryEventKind = Literal["activated", "replaced", "refused", "done", "aborted"]
+TrajectoryEventKind = Literal["activated", "replaced", "refused", "done", "aborted", "dwell_ended"]
 
 EVENT_BACKLOG = 1024
 """`drain_events` keeps at most this many events between two calls, the newest. WHY bounded: a loop that never
@@ -402,6 +456,7 @@ class _Pending:
     at_s: float | None  # on the active clock; None = the next tick
     name: str
     windows: tuple[_Window, ...] = ()  # its path-tolerance windows, on its own clock (`ToleranceWindow`)
+    exits: tuple[_Exit, ...] = ()  # its dwell exits, on its own clock (`DwellExit`)
 
 
 @dataclass(frozen=True, eq=False)
@@ -481,10 +536,15 @@ class JointTrajectoryController(_TrajectoryStreamer):
         self._submit_tolerances(self._names)  # a per-joint tuple of the wrong length fails here, at build
         self._windows = _resolve_windows(path_tolerance, self._names)  # ValueError: a bad window fails the build
 
-    def tick(self, state: JointState, dt: float) -> tuple[ServoCommand, dict[str, float]]:
+    def tick(self, state: JointState, dt: float, signals: Mapping[str, float] | None = None
+             ) -> tuple[ServoCommand, dict[str, float]]:
+        """One control period. `signals` (optional): what the active trajectory's `DwellExit`s are evaluated on;
+        without them no dwell ends early and the controller is the plain JTC."""
         time = self._clock.advance(dt)
         if self._pending is not None:
             time = self._switch_if_due(time)
+        if self._exits and signals is not None and self._hold is None:
+            time = self._exit_dwell(time, signals)
         before = self.status
         command = self._command_at(time, state)
         if self.status != before:
@@ -520,6 +580,7 @@ class JointTrajectoryController(_TrajectoryStreamer):
         name: str = "",
         measured: JointState | None = None,
         path_tolerance: Sequence[ToleranceWindow] | None = None,
+        dwell_exits: Sequence[DwellExit] | None = None,
     ) -> Submission:
         """Hand over the trajectory to run next; the answer is data, and a refusal changes nothing.
 
@@ -551,6 +612,11 @@ class JointTrajectoryController(_TrajectoryStreamer):
                 checked = replace(checked, windows=_resolve_windows(path_tolerance, self._names))
             except ValueError as error:
                 checked = "bad_tolerance", f"trajectory {name!r}: {error}"
+        if isinstance(checked, _Pending) and dwell_exits is not None:
+            try:
+                checked = replace(checked, exits=_resolve_exits(dwell_exits, trajectory))
+            except ValueError as error:
+                checked = "bad_dwell_exit", f"trajectory {name!r}: {error}"
         if not isinstance(checked, _Pending):
             reason, detail = checked
             self._emit("refused", name, reason=reason, detail=detail)
@@ -698,6 +764,23 @@ class JointTrajectoryController(_TrajectoryStreamer):
                 return "start_far_from_measured", f"{what} {mismatch.off('measured')}"
         return _Pending(trajectory, sampler, at_s, name)
 
+    def _exit_dwell(self, time: float, signals: Mapping[str, float]) -> float:
+        """Jump the clock to the end of the dwell it is in when that dwell's condition holds; capped at a pending
+        switch time inside the span (that trajectory must start at its own t = 0, not mid-way)."""
+        for exit_ in self._exits:
+            if not (exit_.start_s - 1e-9 <= time < exit_.end_s - 1e-9) or not exit_.condition.holds(signals):
+                continue
+            target = exit_.end_s
+            if self._pending is not None and self._pending.at_s is not None and time < self._pending.at_s < target:
+                target = self._pending.at_s
+            self._emit("dwell_ended", self.active_name,
+                       detail=f"at {time:.4f} s, {target - time:.4f} s early ({exit_.condition!r})")
+            self._clock.time = target
+            if self._pending is not None:
+                target = self._switch_if_due(target)
+            return target
+        return time
+
     def _switch_if_due(self, time: float) -> float:
         """Switch to the pending trajectory on the tick whose clock crosses its `at_s`. Returns the time to
         sample at: the new clock after a switch, `time` unchanged before it."""
@@ -714,6 +797,7 @@ class JointTrajectoryController(_TrajectoryStreamer):
         self._load(pending.trajectory)
         self._fade = fade
         self._windows = pending.windows  # on the new trajectory's clock, which starts here
+        self._exits = pending.exits
         # WHY the overshoot and not 0 (ARCHITECTURE D3; Zach, 2026-12-02): the trajectory's t = 0 is at_s,
         # not the tick that noticed, so the layer above can decide at any tick before at_s and the switch
         # costs no timing error. From here the clock is the new trajectory's.
