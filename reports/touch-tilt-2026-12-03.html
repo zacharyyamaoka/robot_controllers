@@ -14,6 +14,19 @@ from 50 to 100 mm/s. Picking the lean per pose gets it to 150 mm/s (R2 +10°, R3
 absorb more: W1 and W2 carry <i>less</i> (R3 W1 0.79 → 0.43 of rating). The lean swings the wrist end of the hand to
 sit over the fingertip, so the vertical contact force runs closer to the wrist axes and acts on a shorter lever. The
 three big drives (rated 18 N·m) take a little more.</p>
+<h2>Watch it: lean vs no lean at 150 mm/s</h2>
+<video controls autoplay muted loop playsinline poster="media/touch-tilt-2026-12-04/lean-vs-no-lean.jpg"
+ style="width:100%;border-radius:6px;background:#0b0b0c">
+<source src="media/touch-tilt-2026-12-04/lean-vs-no-lean.mp4" type="video/mp4">
+<img src="media/touch-tilt-2026-12-04/lean-vs-no-lean.gif" alt="lean vs no lean, belt touch at 150 mm/s" style="width:100%">
+</video>
+<p class="small">Four real twin episodes, belt touch at 150 mm/s, today's stiff gains, watch and lift, 5× slow motion; the
+camera looks out along each pose's reach so the tangential lean is side-on. Orange is today (no lean), green is leaned.
+Peak worst-wrist load over the whole episode: R2 0.79 → 0.50, R3 0.92 → 0.45 × rated (G2 allows 0.6 on the first hit);
+peak contact force goes up a little, 16.6 → 19.5 N and 17.0 → 19.2 N. The ~0.4 before touch is the wrists holding the
+hand against gravity during the descent. Rendered by <code>docs/touch_tilt_hero_video.py</code> (frames are logged
+samples; numbers in <code>media/touch-tilt-2026-12-04/peaks.json</code>).</p>
+
 <p class="small">Simulation only: the five-bar twin and the frozen touch study's scenes, controller (today's stiff
 gains), host and bus timing, contact watch, gates and metrics, unchanged. 468 episodes. Code
 <code>src/robot_controllers/bench/touch_tilt.py</code>, rows <code>results/touch_tilt/rows.jsonl</code>.</p>
