@@ -65,6 +65,8 @@ class ServoPlant:
 
     name = "servo_plant"
     joint_names: tuple[str, ...] = ()
+    # amendment 9: True when advance() fills the gear torque and contact depth (samples() then returns them)
+    records_gear_and_depth = False
 
     def __init__(self, board_config: BoardConfig, physics_dt_s: float) -> None:
         self.board_config = board_config
@@ -224,6 +226,15 @@ class ServoPlant:
         self._writes += 1
         return latch[0] if uniform else tuple(latch)
 
+    def board_sample(self, stamp: float) -> dict[str, np.ndarray] | None:
+        """The recorded plant row of the board sample taken at `stamp` (a `read()`'s header stamp): its applied
+        torque `tau` and the feed-forward the board was adding `tau_ff` (copies); None before t = 0 (the
+        unrecorded pre-roll) or past what has been run. What a host-side watch compares (amendment 9.6)."""
+        k = int(math.floor(float(stamp) / self._dt + 0.5))
+        if k < 0 or k >= self._k:
+            return None
+        return {"tau": self._tau[k].copy(), "tau_ff": self._tau_ff[k].copy()}
+
     def _allocate(self, rows: int) -> None:
         joints = len(self.joint_names)
         self._capacity = rows
@@ -247,6 +258,10 @@ class ServoPlant:
         self._tau_fb_board = np.zeros((rows, joints))
         self._latched_tick = np.full((rows, joints), -1, dtype=np.int64)
         self._tau_stop = np.zeros((rows, joints))  # amendment 5: the hard stops' torque (Scene.stops)
+        # amendment 9 (§9.3): the gear's share of each drive's torque and the deepest-loaded contact's penetration,
+        # filled by plants that set `records_gear_and_depth`
+        self._gear_torque = np.zeros((rows, joints))
+        self._contact_depth = np.zeros(rows)
 
     def _grow(self) -> None:
         names = (
@@ -267,6 +282,8 @@ class ServoPlant:
             "_tau_fb_board",
             "_latched_tick",
             "_tau_stop",
+            "_gear_torque",
+            "_contact_depth",
         )
         old = {name: getattr(self, name) for name in names}
         self._allocate(self._capacity * 2)
@@ -310,6 +327,9 @@ class ServoPlant:
             # WHY loud: a plant that silently ignored a stop would score a collision target as free motion
             raise NotImplementedError(f"the {self.name} plant does not honour Scene.stops (see _stopped_model)")
         extra = {"tau_stop": self._tau_stop[:rows].copy()} if getattr(self, "_stops", None) else {}
+        if self.records_gear_and_depth:
+            extra["gear_torque"] = self._gear_torque[:rows].copy()
+            extra["contact_depth_m"] = self._contact_depth[:rows].copy()
         return {**extra,
             "t": self._t[:rows].copy(),
             "q": self._q[:rows].copy(),

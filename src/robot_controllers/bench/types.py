@@ -287,6 +287,9 @@ class EpisodeLog:
     # amendment 5 (§5.4): the hard stops' constraint torque on each joint (N·m, signed, 0 off the stop); None = the
     # scene had no stops
     tau_stop: np.ndarray | None = None  # (N, J)
+    # amendment 9 (§9.3); None = the plant does not record them
+    contact_depth_m: np.ndarray | None = None  # (N,) penetration of the contact carrying the most force (0 = none)
+    gear_torque: np.ndarray | None = None  # (N, J) N·m: tau - armature · q̈, the gear's share of the motor torque
 
     def event_times(self, kind: str) -> list[float]:
         return [float(e["t"]) for e in self.events if e.get("kind") == kind]

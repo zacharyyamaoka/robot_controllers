@@ -18,7 +18,18 @@ from typing import Any
 import numpy as np
 
 from robot_controllers.bench.types import EpisodeLog, GateResult, Rung, RunResult, gate_rows, judge
-from robot_controllers.metrics import collision, contact, cost, decomposition, health, lag, sequence, timing, tracking
+from robot_controllers.metrics import (
+    collision,
+    contact,
+    cost,
+    decomposition,
+    health,
+    lag,
+    sequence,
+    timing,
+    touch,
+    tracking,
+)
 from robot_controllers.metrics.names import BY_NAME, METRICS
 
 Metrics = dict[str, float | int | None]
@@ -205,6 +216,13 @@ def episode_metrics_and_notes(
     else:
         for name in collision.NAMES:
             note(name, "not measured: no hard stop on this rung")
+
+    # the touch ladder (amendment 9, §9.5): the catalogue's names only (the per-drive keys live in touch_metrics)
+    touch_values = touch.touch_metrics(
+        log, ratings=touch.ratings_from_meta(log.meta), stop_t=touch.watch_stop_t(log.events)
+    )
+    for name in touch.NAMES:
+        metrics[name] = touch_values[name]
 
     # cost
     metrics.update(cost.compute_metrics(log.compute_s))
