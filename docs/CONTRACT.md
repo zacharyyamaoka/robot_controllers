@@ -1887,3 +1887,34 @@ package declares its two switchable parts to it.
    built once through the line asked "python" and once asked "cpp" writes byte-identical logs apart from `#` comment
    lines, whose first names the implementation that ran; a twin command one ULP off at one tick is reported as "the
    controller answered differently to identical inputs". Ruler: `tests/test_language_rows.py`.
+
+## Amendment 14 (2026-12-04: the C++ twin catches up with the JTC's windows, dwell exits and `prediction()`; additive)
+
+Main grew the Python `JointTrajectoryController` after amendment 9 (`prediction()`, per-submit `ToleranceWindow` path
+tolerance, per-submit `DwellExit` with `tick(..., signals=)`), so the language line could no longer choose the twin.
+`JointTrajectoryControllerCpp` now has that surface too, bit for bit; everything of amendments 9 to 13 holds.
+
+1. **The ruler.** `tests/test_cpp_parity_windows.py` (committed before the port, `e6d6371`, read-only to it) drives
+   `test_cpp_parity_submit.Walk` with windows (constructor, `submit`, `replace_input`; every malformed kind), dwell exits
+   (jumps, a pending switch capping one, a condition that raises, every malformed kind, the `TypeError` submit raises
+   on `float(None)`) and predictions taken and asked any number of calls later, compared after every call by
+   `parity_kit`; 141 cases, green Python against Python and red on a twin that drops the window from the abort message
+   or answers predictions live. `tests/test_parity_kit.py`'s line coverage of the JTC law counts this ruler too.
+2. **What lives where.** The law owns which window and which dwell holds the clock, the jump, the cap at a pending
+   switch and the `dwell_ended` event; a trajectory's windows and exits are rows of numbers it reads in place
+   (`WindowsView`, `ExitsView`), kept alive by the adapter with the trajectory, by its tag. The adapter resolves them
+   with the Python law's own `_resolve_windows` / `_resolve_exits`; the law applies a refusal (`bad_tolerance`,
+   `bad_dwell_exit`) or a raise in the Python's order, after every other check. A condition is a Python object: the law
+   asks it through `ConditionFn`, exactly when and as often as the Python asks it, and its repr is taken as it holds
+   (the Python's f-string). `prediction()` is the law's `Prediction` struct (what `predicted_state` reads, copied into a
+   buffer of the adapter's, no allocation in C++); `PredictionCpp.predicted_state` runs the very code of
+   `JointTrajectoryController::predicted_state` on it, from any thread.
+3. **The C ABI only grows**: `rc_jtc_features()` is 5 (`rc_jtc_tick5`, `rc_jtc_submit3`, `rc_jtc_set_windows`,
+   `rc_jtc_worst_limit`, `rc_jtc_abort_window`, `rc_jtc_rebind_extras`, `rc_jtc_prediction_*`); `Event` gained the abort's
+   `window` and `SubmitResult` what a deferred raise was (both layouts checked by size). No allocation in a tick.
+4. **Speed unchanged**: six joints, 20,000 ticks, best of five, before and after on the same loaded machine: the law
+   alone 501 ns a plain tick and 521 ns guarded, both times; the adapter's tick 11.1 / 12.1-12.2 us both times.
+5. **A Python-law quirk the twin keeps** (reported, not fixed here): `_resolve_exits` checks a dwell window against the
+   trajectory's times minus `t[0]`, while `_exit_dwell` compares it with the clock, which runs on the trajectory's own
+   `t` axis; for a trajectory whose `t[0]` is not 0 the two disagree. Also, `submit` lets a `TypeError` from
+   `float(DwellExit.start_s)` escape (it catches only `ValueError`), where a malformed `ToleranceWindow` is a refusal.
