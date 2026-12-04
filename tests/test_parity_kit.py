@@ -31,6 +31,7 @@ import parity_kit as kit
 import pytest
 import test_cpp_parity_branching as branching_ruler
 import test_cpp_parity_submit as submit_ruler
+import test_cpp_parity_windows as windows_ruler
 from robot_msgs.sensor import JointState
 from robot_msgs.trajectory import JointTrajectory
 
@@ -766,6 +767,13 @@ def recorded():
             patch.setattr(JointTrajectoryController, "_switch_if_due", witnessed.switch_if_due())
             patch.setattr(joint_trajectory, "fade_from", witnessed.fade_from())
             scripts[name] = [ruler.record(case) for case in ruler.CASES]
+            if name == "submit":
+                # WHY (2026-12-04): the windows, dwell exits and prediction() main added to the JTC law after
+                # this ruler was written are run by tests/test_cpp_parity_windows.py, which drives the same Walk.
+                for case in windows_ruler.CASES:
+                    windows_ruler.record(case)
+                for seed in range(windows_ruler.CONSTRUCTIONS):
+                    windows_ruler.record_constructions(windows_ruler.Case("windows-construct", seed))
         ran[name] = set(lines)
     return scripts, ran, functions, witnessed
 
@@ -815,13 +823,24 @@ NEVER_CALLED_BY = {
         "_switching.fade_from",
         "_switching.commanded_at",
         "_switching.acceleration_commanded_at",
+        # The plain JTC's per-submit windows and dwell exits, and its prediction() (2026-12-04).
+        "joint_trajectory._resolve_windows",
+        "joint_trajectory._resolve_exits",
+        "joint_trajectory.Prediction",
+        "joint_trajectory._path_of",
     ),
 }
 NEVER_REACHED_BY = {
     # Lines of functions both controllers share that only the plain JTC reaches: its blend, and a
     # continuity check switched off (the branching JTC's two tolerances are always numbers).
-    "submit": (),
+    # submit() resolves dwell exits only when it was given some, so the resolver's `None` answer never runs.
+    "submit": (("_resolve_exits", "return ()"),),
     "branching": (
+        # Its tolerance windows: only the plain JTC sets any (2026-12-04).
+        ("_TrajectoryStreamer._command_at", "for index, candidate in enumerate(self._windows)"),
+        ("_TrajectoryStreamer._command_at", "if candidate.start_s <= time < candidate.end_s"),
+        ("_TrajectoryStreamer._command_at", "tolerance, window = candidate.tolerance, index"),
+        ("_TrajectoryStreamer._command_at", "break"),
         ("_TrajectoryStreamer._command_at", "fade = self._fade = None"),
         ("_TrajectoryStreamer._command_at", "position, velocity, effort = fade.mix("),
         ("start_mismatch", "continue"),
