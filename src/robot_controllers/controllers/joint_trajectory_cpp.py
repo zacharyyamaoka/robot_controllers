@@ -5,10 +5,12 @@ amendments 2 and 9).
 with its law in C++ (`cpp/include/robot_controllers/joint_trajectory_controller.hpp` and the switching helpers
 in `switching.hpp`, header-only, no allocation in a tick), contract v2 included: `submit` at a future time on
 the active clock with refusals as data, `cancel_pending`, `predicted_state`, `time_remaining_s`, `pending`,
-`drain_events` and the opt-in blend. The same header runs inside the bam_ws moteus controller node's real-time
+`drain_events` and the opt-in blend, and amendment 14: `prediction()`, per-trajectory path-tolerance windows
+(`path_tolerance=` of the constructor, `replace_input` and `submit`) and dwell exits (`submit(..., dwell_exits=)`,
+`tick(state, dt, signals)`). The same header runs inside the bam_ws moteus controller node's real-time
 thread; this adapter puts it on the ladder so both implementations are ranked on the same rungs.
-tests/test_cpp_parity.py and tests/test_cpp_parity_submit.py pin it to the Python law bit for bit, after every
-call.
+tests/test_cpp_parity.py, tests/test_cpp_parity_submit.py and tests/test_cpp_parity_windows.py pin it to the
+Python law bit for bit, after every call.
 
 What lives where. The C++ law owns every piece of tick-path state: the clock, the active trajectory, the hold,
 the pending submission, the fades and the event backlog. This adapter owns what is words or Python objects:
@@ -31,6 +33,13 @@ warning filters: warn from the Python law's own line, print, call, log, or raise
 right there, as the Python law stops at the ufunc, so the state left behind is the Python's. The measured state
 is read where the Python law reads it: a state that cannot be read raises after the clock, the switch and the
 sample, as the Python tick does.
+
+Amendment 14, the same split: the windows and dwell exits are checked by the Python law's own resolvers
+(`_resolve_windows`, `_resolve_exits`) here and handed to the law as rows of numbers (kept alive with their
+trajectory, by tag); the law applies a refusal or a raise in the Python's order, and owns which window and which
+dwell holds the clock. A dwell exit's condition is a Python object, so the law asks it through a callback, as
+often and in the order the Python law asks it; the event's words (its repr) are taken as it holds. A prediction is
+the law's frozen copy of what `predicted_state` reads, in a buffer of its own, asked from any thread.
 """
 
 from __future__ import annotations
@@ -62,6 +71,9 @@ from robot_controllers.controllers.joint_trajectory import (
     PredictedState,
     Submission,
     TrajectoryEvent,
+    _path_of,
+    _resolve_exits,
+    _resolve_windows,
 )
 from robot_controllers.core import Status
 
@@ -70,7 +82,8 @@ INCLUDE_DIR = CPP_DIR / "include" / "robot_controllers"
 HEADER = INCLUDE_DIR / "joint_trajectory_controller.hpp"
 SHIM = CPP_DIR / "jtc_capi.cpp"
 ABI_VERSION = 1
-FEATURES = 4  # rc_jtc_features(): contract v2, the Python law's effects (11), numpy's errors as they happen (12)
+FEATURES = 5  # rc_jtc_features(): contract v2, the Python law's effects (11), numpy's errors as they happen (12),
+# windows, dwell exits and the frozen prediction (14)
 # WHY these flags: -ffp-contract=off keeps (1 - w) * a + w * b free of fused multiply-adds, so the samples
 # round exactly as numpy's; -O2 without -ffast-math keeps IEEE semantics (NaN measurements must stay NaN).
 COMPILE_FLAGS = ("-std=c++17", "-O2", "-fPIC", "-shared", "-ffp-contract=off", "-fno-fast-math")
@@ -89,15 +102,20 @@ _REASONS = (
     "start_far_from_measured",
     "aborted",
     "bad_trajectory",
+    "",  # 7: kDeferredError, never a refusal
+    "",  # 8: kFault, never a refusal
+    "bad_tolerance",
+    "bad_dwell_exit",
 )
 _DEFERRED_ERROR = 7
 _FAULT = 8
-_TICK_STATE_CHECK, _TICK_STATE_POSITIONS, _TICK_FAULT, _TICK_HOLD_RAISES = -3, -4, -5, -6
+_TICK_STATE_CHECK, _TICK_STATE_POSITIONS, _TICK_FAULT, _TICK_HOLD_RAISES, _TICK_CONDITION = -3, -4, -5, -6, -7
 _EFFECTS = 16  # rc_jtc_tick4: the effects block was written
 _STATE_CHECK_OK, _STATE_POSITIONS_OK, _STATE_HOLD_RAISES = 1, 2, 4
 _STATUS_CODES = {"running": 0, "done": 1, "aborted": 2}  # anything else written: 3
 _EFFECTS_CAPACITY = 512  # PythonEffects::kCapacity
-_EVENT_KINDS = ("activated", "replaced", "refused", "done", "aborted")
+_EVENT_KINDS = ("activated", "replaced", "refused", "done", "aborted", "dwell_ended")
+_EXTRA_NONE, _EXTRA_RESOLVED, _EXTRA_REFUSED, _EXTRA_RAISES = range(4)  # robot_controllers::ExtraMode
 _QUANTITIES = ("position", "velocity")
 _MEASURED_NONE, _MEASURED_POSITIONS, _MEASURED_UNREADABLE, _MEASURED_RAISES = range(4)
 _EVENT_BACKLOG = 1024
@@ -116,6 +134,8 @@ class _Event(ctypes.Structure):
         ("clock_s", ctypes.c_double),
         ("value", ctypes.c_double),
         ("limit", ctypes.c_double),
+        ("window", ctypes.c_int),
+        ("pad", ctypes.c_int),
     ]
 
 
@@ -129,6 +149,8 @@ class _SubmitResult(ctypes.Structure):
         ("error", ctypes.c_double),
         ("tolerance", ctypes.c_double),
         ("clock_s", ctypes.c_double),
+        ("deferred", ctypes.c_int),
+        ("pad", ctypes.c_int),
     ]
 
 
@@ -247,6 +269,10 @@ def _numpy_sink(site: int, op: int, flags: int) -> int:
 
 
 NUMPY_SINK = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint)
+# robot_controllers::ConditionFn: (context, the trajectory's tag, the exit's index, the words' reference out).
+CONDITION = ctypes.CFUNCTYPE(
+    ctypes.c_int, ctypes.c_void_p, ctypes.c_longlong, ctypes.c_longlong, ctypes.POINTER(ctypes.c_longlong)
+)
 _SINK = NUMPY_SINK(_numpy_sink)  # kept alive for the process: both libraries call it
 
 
@@ -448,6 +474,7 @@ def load_library() -> ctypes.CDLL:
             library.rc_jtc_event_size() != ctypes.sizeof(_Event)
             or library.rc_jtc_submit_result_size() != ctypes.sizeof(_SubmitResult)
             or library.rc_jtc_effects_size() != ctypes.sizeof(_Effects)
+        or library.rc_jtc_prediction_size() <= 0
         ):
             raise RuntimeError(f"{path}: the event or submit-result layout differs from this adapter's")
         _library = library
@@ -520,6 +547,22 @@ def _declare(library: ctypes.CDLL) -> None:
         "rc_jtc_save": ([pointer, pointer], None),
         "rc_jtc_restore": ([pointer, pointer], None),
         "rc_jtc_rebind": ([pointer, longlong, pointer, pointer, pointer, pointer, pointer], None),
+        "rc_jtc_set_windows": ([pointer, pointer, size, size], None),
+        "rc_jtc_tick5": ([pointer, pointer, integer, double, pointer, pointer, integer, CONDITION, pointer], integer),
+        "rc_jtc_submit3": (
+            [pointer, longlong, size, size, pointer, pointer, pointer, pointer, pointer, longlong, integer, double,
+             longlong, pointer, pointer, pointer, integer, pointer, longlong, longlong,
+             integer, pointer, size, size, longlong, integer, pointer, size, longlong,
+             ctypes.POINTER(_SubmitResult), ctypes.POINTER(_Effects)],
+            integer,
+        ),
+        "rc_jtc_worst_limit": ([pointer], double),
+        "rc_jtc_abort_window": ([pointer], integer),
+        "rc_jtc_rebind_extras": ([pointer, longlong, pointer, pointer], None),
+        "rc_jtc_prediction_size": ([], size),
+        "rc_jtc_take_prediction": ([pointer, pointer], None),
+        "rc_jtc_prediction_predict": ([pointer, double, pointer, pointer, pointer, pointer], integer),
+        "rc_jtc_prediction_rebind": ([pointer, longlong, pointer, pointer, pointer, pointer, pointer], None),
     }
     for name, (argtypes, restype) in signatures.items():
         function = getattr(library, name)
@@ -533,6 +576,42 @@ def _contiguous(values: np.ndarray | None) -> np.ndarray | None:
 
 def _address(values: np.ndarray | None) -> int | None:
     return None if values is None else values.ctypes.data
+
+
+class _Extras:
+    """A trajectory's tolerance windows and dwell exits as the law reads them (amendment 14): rows of numbers it
+    reads in place (kept alive here, with the trajectory, by tag) and the exits' conditions it asks by index."""
+
+    __slots__ = ("windows", "window_count", "stride", "checked", "exits", "exit_count", "conditions")
+
+    def __init__(self, windows: tuple = (), exits: tuple = (), joints: int = 0) -> None:
+        self.window_count, self.stride = len(windows), 3 + joints
+        self.windows = None
+        self.checked = False  # a window checks the path: the tick reads the measured positions
+        if windows:
+            self.windows = np.zeros((len(windows), self.stride))
+            for row, window in zip(self.windows, windows, strict=True):
+                row[0], row[1] = window.start_s, window.end_s
+                if window.tolerance is not None:
+                    row[2] = 1.0
+                    row[3:] = window.tolerance
+                    self.checked = True
+        self.exit_count = len(exits)
+        self.exits = np.array([[exit_.start_s, exit_.end_s] for exit_ in exits], dtype=np.float64) if exits else None
+        self.conditions = tuple(exit_.condition for exit_ in exits)
+
+    def __reduce__(self):
+        return (_rebuild_extras, (tuple(getattr(self, name) for name in _Extras.__slots__),))
+
+
+def _rebuild_extras(values: tuple) -> _Extras:
+    extras = _Extras.__new__(_Extras)
+    for name, value in zip(_Extras.__slots__, values, strict=True):
+        setattr(extras, name, value)
+    return extras
+
+
+_NO_EXTRAS = _Extras()
 
 
 def _trajectory_arrays(trajectory: JointTrajectory) -> tuple[np.ndarray | None, ...]:
@@ -554,7 +633,13 @@ class JointTrajectoryControllerCpp:
     _mode = "time_driven"
     implementation = "cpp"
 
-    def __init__(self, trajectory: JointTrajectory, config: JointTrajectoryConfig | None = None) -> None:
+    def __init__(
+        self,
+        trajectory: JointTrajectory,
+        config: JointTrajectoryConfig | None = None,
+        *,
+        path_tolerance=None,
+    ) -> None:
         self.config = config if config is not None else JointTrajectoryConfig()
         # WHY captured once: the Python law reads these two at the build (`_TrajectoryStreamer.__init__`), so a
         # config written later changes only what it reads on each call (the submit checks and the blend).
@@ -575,9 +660,13 @@ class JointTrajectoryControllerCpp:
         self._pending_name = ctypes.c_longlong()
         self._pending_has_at = ctypes.c_int()
         self._pending_at_s = ctypes.c_double()
-        self._tick = self._library.rc_jtc_tick4
+        self._tick = self._library.rc_jtc_tick5
         self._effects = _Effects()
         self._effects_address = ctypes.addressof(self._effects)
+        self._condition = CONDITION(_condition_callback(weakref.ref(self)))
+        self._tick_signals = None  # the signals of the tick in progress (what the conditions are asked on)
+        self._condition_error: BaseException | None = None
+        self._checked_tags: set[int] = set()  # trajectories with a window that checks the path
         self._status: Status = "running"
         self.message = ""
         # WHY plain attributes the adapter counts on: the Python law's are, and it adds 1 at every switch to
@@ -587,12 +676,14 @@ class JointTrajectoryControllerCpp:
         self._active_name: object = ""
         self._blend = None
         self._sync_blend()
-        self._load(trajectory, replace=False)
+        tag = self._load(trajectory, replace=False)
         self._submit_tolerances(self._names)  # a per-joint tuple of the wrong length fails here, at build
+        self._set_windows(tag, _resolve_windows(path_tolerance, self._names))  # ValueError: a bad window fails the build
 
     # --- the law of §2 -------------------------------------------------------------------------------------
 
-    def _load(self, trajectory: JointTrajectory, *, replace: bool) -> None:
+    def _load(self, trajectory: JointTrajectory, *, replace: bool) -> int:
+        """Load `trajectory` into the law (Python `_load`); its tag."""
         # Everything that can fail is checked before anything is assigned: a refused input changes nothing.
         sampler = TrajectorySampler(trajectory)
         names = sampler.joint_names
@@ -621,7 +712,7 @@ class JointTrajectoryControllerCpp:
         if code != 0:
             del self._refs[names_ref]
             raise ValueError(f"the C++ law refused the trajectory: {_LOAD_ERRORS.get(code, code)}")
-        self._trajectories[tag] = (trajectory, arrays)
+        self._trajectories[tag] = (trajectory, arrays, _NO_EXTRAS)
         self._settings = settings  # the C++ law copied them; kept for symmetry with the arrays
         self.trajectory = trajectory
         self._names = template.name
@@ -638,6 +729,18 @@ class JointTrajectoryControllerCpp:
         self._status = "running"
         self.message = ""
         self._forget_trajectories()
+        return tag
+
+    def _set_windows(self, tag: int, windows: tuple) -> None:
+        """The active trajectory's windows (`tag`, just loaded), as the Python's `self._windows = windows`."""
+        if not windows:
+            return
+        extras = _Extras(windows, (), self._count)
+        trajectory, arrays, _ = self._trajectories[tag]
+        self._trajectories[tag] = (trajectory, arrays, extras)
+        if extras.checked:
+            self._checked_tags.add(tag)
+        self._library.rc_jtc_set_windows(self._handle, _address(extras.windows), extras.window_count, extras.stride)
 
     # --- attributes the Python law keeps as plain attributes and its law reads -----------------------------
 
@@ -667,7 +770,8 @@ class JointTrajectoryControllerCpp:
         self._refs[ref] = value
         self._library.rc_jtc_set_active_name(self._handle, ref)
 
-    def tick(self, state: JointState, dt: float) -> tuple[ServoCommand, dict[str, float]]:
+    def tick(self, state: JointState, dt: float, signals=None) -> tuple[ServoCommand, dict[str, float]]:
+        """One control period; `signals` are what the active trajectory's dwell exits are asked on (None: none is)."""
         dt = check_dt(dt)
         if self.config.blend_s is not self._blend:
             self._sync_blend()
@@ -675,7 +779,7 @@ class JointTrajectoryControllerCpp:
         # clock, the switch and the sample (the Python law reads it in _command_at).
         address, read, check_error, positions_error = None, _STATE_CHECK_OK | _STATE_POSITIONS_OK, None, None
         unbuildable = None
-        if self._tolerance is not None:
+        if self._tolerance is not None or self._checked_tags:
             try:
                 raw = self._selector.positions(state)
                 measured = joint_vector(raw, self._count)
@@ -695,9 +799,26 @@ class JointTrajectoryControllerCpp:
             except Exception as error:
                 check_error, read = error, _STATE_POSITIONS_OK
         block = self._block  # WHY a local: the command is built from the very block the law wrote
-        code = self._tick(self._handle, address, read, dt, self._block_address, self._effects_address)
+        self._tick_signals = signals
+        try:
+            code = self._tick(
+                self._handle,
+                address,
+                read,
+                dt,
+                self._block_address,
+                self._effects_address,
+                int(signals is not None),
+                self._condition,
+                None,
+            )
+        finally:
+            self._tick_signals = None
         if code < 0:
             self._show_after_raise()
+            if code == _TICK_CONDITION:  # a dwell exit's condition raised where the Python law asks it
+                error, self._condition_error = self._condition_error, None
+                raise error  # type: ignore[misc]
             if code == _TICK_STATE_CHECK:
                 replay_effects(self._effects)
                 raise check_error  # type: ignore[misc]
@@ -735,10 +856,15 @@ class JointTrajectoryControllerCpp:
             replay_effects(self._effects)
         return command, {}
 
-    def replace_input(self, message: JointTrajectory) -> None:
+    def replace_input(self, message: JointTrajectory, *, path_tolerance=None) -> None:
         """Run `message` from now: its t = 0 is the next tick. Accepted in any status. A hard switch, never
-        blended; a pending submit is dropped (a `replaced` event)."""
-        self._load(message, replace=True)
+        blended; a pending submit is dropped (a `replaced` event). `path_tolerance` as `submit`'s; a bad window
+        raises ValueError before anything changes."""
+        windows = ()
+        if path_tolerance is not None:  # checked before anything changes; the names as `_load` will see them
+            windows = _resolve_windows(path_tolerance, TrajectorySampler(_path_of(message)).joint_names)
+        tag = self._load(message, replace=True)
+        self._set_windows(tag, windows)
         self._law_input = self._library.rc_jtc_active_input(self._handle)
         self.active_input += 1
         self._active_name = ""  # the law's too
@@ -752,6 +878,8 @@ class JointTrajectoryControllerCpp:
         at_s: float | None = None,
         name: str = "",
         measured: JointState | None = None,
+        path_tolerance=None,
+        dwell_exits=None,
     ) -> Submission:
         """Hand over the trajectory to run next; the answer is data, and a refusal changes nothing (see
         `JointTrajectoryController.submit`)."""
@@ -788,7 +916,33 @@ class JointTrajectoryControllerCpp:
                 mode, text = _MEASURED_UNREADABLE, f"{what}: the measured state cannot be read ({error})"
             except Exception as error:  # raised only if the law gets as far as reading it, as Python's
                 mode, deferred = _MEASURED_RAISES, error
-        name_ref, text_ref, detail_ref, tag = (next(self._ids) for _ in range(4))
+        # Amendment 14: the windows, then the dwell exits, resolved by the Python law's own resolvers. The law
+        # applies them only once every other check passed, as the Python resolves them only then.
+        extras, windows_mode, windows_text, exits_mode, exits_text = _NO_EXTRAS, _EXTRA_NONE, None, _EXTRA_NONE, None
+        raised: list[BaseException | None] = [deferred, None, None]
+        windows: tuple = ()
+        exits: tuple = ()
+        if bad is None and path_tolerance is not None:
+            try:
+                windows, windows_mode = _resolve_windows(path_tolerance, self._names), _EXTRA_RESOLVED
+            except ValueError as error:
+                windows_mode, windows_text = _EXTRA_REFUSED, f"{what}: {error}"
+            except Exception as error:  # raised by the Python's submit, once the law gets that far
+                windows_mode, raised[1] = _EXTRA_RAISES, error
+        if bad is None and dwell_exits is not None and windows_mode in (_EXTRA_NONE, _EXTRA_RESOLVED):
+            try:
+                exits, exits_mode = _resolve_exits(dwell_exits, trajectory), _EXTRA_RESOLVED
+            except ValueError as error:
+                exits_mode, exits_text = _EXTRA_REFUSED, f"{what}: {error}"
+            except Exception as error:
+                exits_mode, raised[2] = _EXTRA_RAISES, error
+        if windows or exits:
+            extras = _Extras(windows, exits, self._count)
+        name_ref, text_ref, detail_ref, tag, windows_ref, exits_ref = (next(self._ids) for _ in range(6))
+        if windows_text is not None:
+            self._refs[windows_ref] = windows_text
+        if exits_text is not None:
+            self._refs[exits_ref] = exits_text
         self._refs[name_ref] = name
         if bad is not None:
             self._refs[text_ref] = bad
@@ -800,7 +954,7 @@ class JointTrajectoryControllerCpp:
         tolerance_arrays = tuple(_contiguous(t) for t in tolerances)
         result = self._result
         effects = self._effects
-        accepted = self._library.rc_jtc_submit2(
+        accepted = self._library.rc_jtc_submit3(
             self._handle,
             text_ref if bad is not None else 0,
             0 if bad is not None else len(trajectory),
@@ -815,25 +969,41 @@ class JointTrajectoryControllerCpp:
             _address(measured_positions),
             text_ref,
             detail_ref,
+            windows_mode,
+            _address(extras.windows),
+            extras.window_count,
+            extras.stride,
+            windows_ref,
+            exits_mode,
+            _address(extras.exits),
+            extras.exit_count,
+            exits_ref,
             ctypes.byref(result),
             ctypes.byref(effects),
         )
+        if effects.fault or result.reason == _DEFERRED_ERROR:
+            for ref in (name_ref, text_ref, windows_ref, exits_ref):
+                self._refs.pop(ref, None)
         if effects.fault:  # the Python law raised in its checks: nothing changed
-            self._refs.pop(name_ref, None)
-            self._refs.pop(text_ref, None)
             replay_effects(effects)
         if result.reason == _DEFERRED_ERROR:
-            self._refs.pop(name_ref, None)
-            self._refs.pop(text_ref, None)
-            raise deferred  # type: ignore[misc]
+            raise raised[result.deferred]  # type: ignore[misc]
         if not accepted:
             reason = _REASONS[result.reason]
-            detail = self._refusal_detail(reason, what, at_s, result, bad, text)
+            if reason == "bad_tolerance":
+                detail = windows_text
+            elif reason == "bad_dwell_exit":
+                detail = exits_text
+            else:
+                detail = self._refusal_detail(reason, what, at_s, result, bad, text)
             self._refs[detail_ref] = detail
             self._forget_refs()
             return Submission(False, reason, detail, at_s, "")
-        self._refs.pop(text_ref, None)
-        self._trajectories[tag] = (trajectory, arrays)
+        for ref in (text_ref, windows_ref, exits_ref):
+            self._refs.pop(ref, None)
+        self._trajectories[tag] = (trajectory, arrays, extras)
+        if extras.checked:
+            self._checked_tags.add(tag)
         replaced = "" if result.replaced < 0 else self._refs[result.replaced]
         if at_s is None:
             detail = "starts on the next tick"
@@ -865,6 +1035,13 @@ class JointTrajectoryControllerCpp:
         ):
             replay_effects(self._effects)
         return PredictedState(position, velocity, acceleration)
+
+    def prediction(self) -> PredictionCpp:
+        """`predicted_state` frozen at this instant: a value another thread may ask at any time, which later ticks
+        and submits never change (Python `Prediction`, amendment 14)."""
+        if self.config.blend_s is not self._blend:
+            self._sync_blend()
+        return PredictionCpp._take(self)
 
     # --- status for the layer above ------------------------------------------------------------------------
 
@@ -922,7 +1099,7 @@ class JointTrajectoryControllerCpp:
         next_id = next(self._ids)
         self._ids = itertools.count(next_id + 1)
         state["_ids"] = next_id
-        state["_trajectories"] = {tag: kept[0] for tag, kept in self._trajectories.items()}
+        state["_trajectories"] = {tag: (kept[0], kept[2]) for tag, kept in self._trajectories.items()}
         return (_restore, (type(self), blob.raw, state))
 
     def _attach(self, blob: bytes | None) -> None:
@@ -937,14 +1114,18 @@ class JointTrajectoryControllerCpp:
         self._pending_name = ctypes.c_longlong()
         self._pending_has_at = ctypes.c_int()
         self._pending_at_s = ctypes.c_double()
-        self._tick = library.rc_jtc_tick4
+        self._tick = library.rc_jtc_tick5
         self._effects = _Effects()
         self._effects_address = ctypes.addressof(self._effects)
+        self._condition = CONDITION(_condition_callback(weakref.ref(self)))
+        self._tick_signals = None
+        self._condition_error = None
         if blob is None:
             return
         library.rc_jtc_restore(self._handle, blob)
-        for tag, (_, arrays) in self._trajectories.items():
+        for tag, (_, arrays, extras) in self._trajectories.items():
             library.rc_jtc_rebind(self._handle, tag, *(_address(array) for array in arrays[:5]))
+            library.rc_jtc_rebind_extras(self._handle, tag, _address(extras.windows), _address(extras.exits))
         self._block = np.empty((3, self._count))
         self._block_address = self._block.ctypes.data
 
@@ -995,7 +1176,8 @@ class JointTrajectoryControllerCpp:
         if self._status == "aborted":
             worst = self._library.rc_jtc_worst_joint(self._handle)
             error = self._library.rc_jtc_worst_error(self._handle)
-            return _path_abort(self._names, worst, error, float(self._tolerance[worst]))
+            limit = self._library.rc_jtc_worst_limit(self._handle)
+            return _path_abort(self._names, worst, error, limit, self._library.rc_jtc_abort_window(self._handle))
         return ""
 
     def _refusal_detail(
@@ -1038,11 +1220,13 @@ class JointTrajectoryControllerCpp:
         elif detail_kind == 2:
             detail = f"trajectory ended at {event.value:.3f} s; holding its last sample"
         elif detail_kind == 3:
-            detail = _path_abort(self._refs[event.ref], event.joint, event.value, event.limit)
+            detail = _path_abort(self._refs[event.ref], event.joint, event.value, event.limit, event.window)
         elif detail_kind == 4:
             detail = "the controller aborted before its switch time"
         elif detail_kind == 5:
             detail = "dropped by replace_input"
+        elif detail_kind == 7:  # the condition's words were taken as it held (the Python's f-string)
+            detail = f"at {event.value:.4f} s, {event.limit - event.value:.4f} s early ({self._refs[event.ref]})"
         else:
             detail = f"replaced by {self._refs[event.ref]!r}"
         reason = _REASONS[event.reason] if kind == "refused" else ""
@@ -1056,6 +1240,7 @@ class JointTrajectoryControllerCpp:
         count = self._library.rc_jtc_live_tags(self._handle, tags, _LIVE_TAGS)
         live = set(tags[:count])
         self._trajectories = {tag: kept for tag, kept in self._trajectories.items() if tag in live}
+        self._checked_tags &= live
 
     def _forget_refs(self, *, force: bool = False) -> None:
         """Let go of the words the law no longer refers to (after a drain, or once there are many)."""
@@ -1070,7 +1255,8 @@ class JointTrajectoryControllerCpp:
 _NOT_COPIED = frozenset(
     {
         "_library", "_handle", "_events", "_result", "_pending_name", "_pending_has_at", "_pending_at_s", "_tick",
-        "_effects", "_effects_address", "_block", "_block_address", "_ids", "_trajectories",
+        "_effects", "_effects_address", "_block", "_block_address", "_ids", "_trajectories", "_condition",
+        "_tick_signals", "_condition_error",
     }
 )
 
@@ -1081,13 +1267,97 @@ def _restore(cls: type, blob: bytes, state: dict) -> JointTrajectoryControllerCp
     trajectories = state.pop("_trajectories")
     controller._ids = itertools.count(state.pop("_ids"))
     controller.__dict__.update(state)
-    controller._trajectories = {tag: (trajectory, _trajectory_arrays(trajectory)) for tag, trajectory in trajectories.items()}
+    controller._trajectories = {
+        tag: (trajectory, _trajectory_arrays(trajectory), extras) for tag, (trajectory, extras) in trajectories.items()
+    }
     controller._attach(blob)
     return controller
 
 
-def _path_abort(names: tuple[str, ...], worst: int, error: float, tolerance: float) -> str:
+def _path_abort(names: tuple[str, ...], worst: int, error: float, tolerance: float, window: int = -1) -> str:
+    which = "" if window < 0 else f", window {window}"
     return (
         f"{names[worst]} was {math.degrees(error):.2f} deg off the path "
-        f"(tolerance {math.degrees(tolerance):.2f} deg); holding where it was measured"
+        f"(tolerance {math.degrees(tolerance):.2f} deg{which}); holding where it was measured"
     )
+
+
+def _condition_callback(owner: weakref.ref):
+    """The function the law calls to ask a dwell exit's condition (Python `_exit_dwell`: `holds(signals)`, then,
+    when it holds, the event's words with its repr). WHY through a weak reference: the controller holds the ctypes
+    callback, so a strong one would keep the controller (and its C++ handle) alive forever."""
+
+    def ask(context: int | None, tag: int, index: int, text) -> int:
+        controller = owner()
+        if controller is None:
+            return 0
+        try:
+            condition = controller._trajectories[tag][2].conditions[index]
+            if not condition.holds(controller._tick_signals):
+                return 0
+            ref = next(controller._ids)
+            controller._refs[ref] = repr(condition)
+            text[0] = ref
+            return 1
+        except BaseException as error:  # re-raised by tick(), after the law stopped where Python's raised
+            controller._condition_error = error
+            return -1
+
+    return ask
+
+
+class PredictionCpp:
+    """`JointTrajectoryController.prediction()`'s answer, for the C++ law (Python `Prediction`): what
+    `predicted_state` reads, frozen at one instant in a buffer of its own; `predicted_state(at_s)` answers bit for bit
+    what the controller's own answered then, however the controller moves on, from any thread."""
+
+    __slots__ = ("_library", "_buffer", "_joints", "_trajectories", "__weakref__")
+
+    @classmethod
+    def _take(cls, controller: JointTrajectoryControllerCpp) -> PredictionCpp:
+        library = controller._library
+        prediction = cls.__new__(cls)
+        prediction._library = library
+        # WHY doubles: the law's struct holds doubles, so the buffer is aligned for them.
+        prediction._buffer = (ctypes.c_double * -(-library.rc_jtc_prediction_size() // 8))()
+        library.rc_jtc_take_prediction(controller._handle, prediction._buffer)
+        prediction._joints = controller._count
+        # The trajectories it reads in place, kept alive while it lives (the controller lets go of them).
+        prediction._trajectories = {tag: kept[:2] for tag, kept in controller._trajectories.items()}
+        return prediction
+
+    def predicted_state(self, at_s: float) -> PredictedState:
+        """`JointTrajectoryController.predicted_state` as it stood when this was taken (same code, same values)."""
+        at_s = float(at_s)
+        count = self._joints
+        position, velocity, acceleration = np.empty(count), np.empty(count), np.empty(count)
+        effects = _Effects()  # its own: another thread may ask at the same time
+        if self._library.rc_jtc_prediction_predict(
+            self._buffer,
+            at_s,
+            position.ctypes.data,
+            velocity.ctypes.data,
+            acceleration.ctypes.data,
+            ctypes.addressof(effects),
+        ):
+            replay_effects(effects)
+        return PredictedState(position, velocity, acceleration)
+
+    def __reduce__(self):
+        """A copy (copy.deepcopy, pickle in a process of the same build) answers as this one does."""
+        trajectories = {tag: kept[0] for tag, kept in self._trajectories.items()}
+        return (_restore_prediction, (bytes(self._buffer), self._joints, trajectories))
+
+
+def _restore_prediction(blob: bytes, joints: int, trajectories: dict) -> PredictionCpp:
+    library = load_library()
+    prediction = PredictionCpp.__new__(PredictionCpp)
+    prediction._library = library
+    prediction._buffer = (ctypes.c_double * (len(blob) // 8)).from_buffer_copy(blob)
+    prediction._joints = joints
+    prediction._trajectories = {}
+    for tag, trajectory in trajectories.items():
+        arrays = _trajectory_arrays(trajectory)
+        prediction._trajectories[tag] = (trajectory, arrays)
+        library.rc_jtc_prediction_rebind(prediction._buffer, tag, *(_address(array) for array in arrays))
+    return prediction

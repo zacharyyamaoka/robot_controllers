@@ -22,6 +22,7 @@ struct Handle {
 // then points its samplers at the new process's arrays (rc_jtc_rebind).
 static_assert(std::is_trivially_copyable<robot_controllers::JointTrajectoryController>::value,
               "the law's state is copied as bytes");
+static_assert(std::is_trivially_copyable<robot_controllers::Prediction>::value, "a prediction is copied as bytes");
 
 long long thread_cpu_ns() {
   timespec now{};
@@ -41,7 +42,10 @@ int rc_jtc_abi_version(void) { return 1; }
 // without this symbol is contract v1 only. 3 = the Python law's effects too (rc_jtc_tick4, rc_jtc_predict2,
 // rc_jtc_submit2; CONTRACT amendment 11). 4 = numpy's errors as they happen (rc_jtc_set_numpy_sink), written
 // attributes (rc_jtc_set_active_name, rc_jtc_set_status) and copies (rc_jtc_save / restore / rebind; amendment 12).
-int rc_jtc_features(void) { return 4; }
+// 5 = tolerance windows, dwell exits and the frozen prediction (amendment 14): rc_jtc_set_windows, rc_jtc_tick5,
+// rc_jtc_submit3, rc_jtc_worst_limit, rc_jtc_abort_window, rc_jtc_rebind_extras and rc_jtc_prediction_*; the event
+// and submit-result layouts grew (rc_jtc_event_size, rc_jtc_submit_result_size).
+int rc_jtc_features(void) { return 5; }
 
 int rc_jtc_max_joints(void) { return static_cast<int>(robot_controllers::JointTrajectoryController::kMaxJoints); }
 
@@ -323,6 +327,126 @@ void rc_jtc_restore(void* handle, const void* state) {
 void rc_jtc_rebind(void* handle, long long tag, const double* times, const double* positions, const double* velocities,
                    const double* accelerations, const double* effort) {
   static_cast<Handle*>(handle)->controller.rebind(tag, times, positions, velocities, accelerations, effort);
+}
+
+// --- amendment 14 (rc_jtc_features() >= 5) --------------------------------------------------------------------
+
+// The active trajectory's tolerance windows: `count` rows of `stride` doubles (robot_controllers::WindowsView),
+// kept alive by the caller while that trajectory is active. Set right after the load (build, replace_input).
+void rc_jtc_set_windows(void* handle, const double* rows, size_t count, size_t stride) {
+  static_cast<Handle*>(handle)->controller.set_windows(robot_controllers::WindowsView{rows, count, stride});
+}
+
+// rc_jtc_tick4 with the tick's signals: `has_signals` 0 is Python's signals=None (no dwell exit is asked);
+// otherwise a dwell exit whose window holds the clock asks `condition(context, tag, index, &text)`.
+int rc_jtc_tick5(void* handle, const double* measured_positions, int state, double dt, double* out,
+                 robot_controllers::EffectsOut* effects, int has_signals, robot_controllers::ConditionFn condition,
+                 void* context) {
+  auto* held = static_cast<Handle*>(handle);
+  auto& controller = held->controller;
+  const robot_controllers::EffectsCall call;
+  const long long started = thread_cpu_ns();
+  const int ticked = controller.tick_checked(measured_positions, dt, state, has_signals != 0, condition, context);
+  held->law_cpu_ns = thread_cpu_ns() - started;
+  if (ticked < 0) {
+    call.write(effects);
+    return ticked;
+  }
+  const std::size_t joints = controller.joints();
+  const double* position = controller.position();
+  const double* velocity = controller.velocity();
+  const double* effort = controller.feedforward_effort();
+  for (std::size_t joint = 0; joint < joints; ++joint) {
+    out[joint] = position[joint];
+    out[joints + joint] = velocity[joint];
+    out[2 * joints + joint] = effort[joint];
+  }
+  int code = static_cast<int>(controller.status()) | (controller.switched() ? 4 : 0) |
+             (controller.hold_latched() ? 8 : 0);
+  if (call.any()) {
+    call.write(effects);
+    code |= 16;
+  }
+  return code;
+}
+
+// rc_jtc_submit2 with the submit's windows and dwell exits, as the caller resolved them (robot_controllers::
+// ExtraMode each; rows as rc_jtc_set_windows's, and [start_s, end_s] per exit). out->deferred says what raised
+// when out->reason is kDeferredError.
+int rc_jtc_submit3(void* handle, long long bad_ref, size_t samples, size_t joints, const double* times,
+                   const double* positions, const double* velocities, const double* accelerations,
+                   const double* effort, long long tag, int has_at, double at_s, long long name,
+                   const double* continuity_tol_rad, const double* continuity_tol_rad_s,
+                   const double* start_tolerance_rad, int measured_mode, const double* measured, long long text_ref,
+                   long long detail_ref, int windows_mode, const double* windows, size_t windows_count,
+                   size_t windows_stride, long long windows_text, int exits_mode, const double* exits,
+                   size_t exits_count, long long exits_text, robot_controllers::SubmitResult* out,
+                   robot_controllers::EffectsOut* effects) {
+  const robot_controllers::EffectsCall call;
+  auto& controller = static_cast<Handle*>(handle)->controller;
+  robot_controllers::Sampler candidate;
+  robot_controllers::SubmitRequest request;
+  if (times != nullptr && (positions != nullptr || joints == 0) && samples > 0 && joints == controller.joints()) {
+    const robot_controllers::TrajectoryView view{times, positions, velocities, effort, samples, joints};
+    candidate = robot_controllers::Sampler::of(view, accelerations, tag);
+    request.trajectory = &candidate;
+  }
+  request.bad_ref = bad_ref;
+  request.has_at = has_at != 0;
+  request.at_s = at_s;
+  request.name = name;
+  request.continuity_tol_rad = continuity_tol_rad;
+  request.continuity_tol_rad_s = continuity_tol_rad_s;
+  request.start_tolerance_rad = start_tolerance_rad;
+  request.measured_mode = static_cast<robot_controllers::MeasuredMode>(measured_mode);
+  request.measured = measured;
+  request.text_ref = text_ref;
+  request.detail_ref = detail_ref;
+  request.windows_mode = static_cast<robot_controllers::ExtraMode>(windows_mode);
+  request.windows = robot_controllers::WindowsView{windows, windows_count, windows_stride};
+  request.windows_text = windows_text;
+  request.exits_mode = static_cast<robot_controllers::ExtraMode>(exits_mode);
+  request.exits = robot_controllers::ExitsView{exits, exits_count};
+  request.exits_text = exits_text;
+  const int accepted = controller.submit(request, out) ? 1 : 0;
+  call.write(effects);
+  return accepted;
+}
+
+double rc_jtc_worst_limit(const void* handle) { return static_cast<const Handle*>(handle)->controller.worst_limit(); }
+
+int rc_jtc_abort_window(const void* handle) { return static_cast<const Handle*>(handle)->controller.abort_window(); }
+
+// After rc_jtc_restore: point trajectory `tag`'s windows and dwell exits at this process's rows.
+void rc_jtc_rebind_extras(void* handle, long long tag, const double* windows, const double* exits) {
+  static_cast<Handle*>(handle)->controller.rebind_extras(tag, windows, exits);
+}
+
+size_t rc_jtc_prediction_size(void) { return sizeof(robot_controllers::Prediction); }
+
+// `prediction()`: writes what predicted_state reads into the caller's buffer (rc_jtc_prediction_size bytes,
+// aligned for a double). Allocates nothing; the controller is unchanged.
+void rc_jtc_take_prediction(const void* handle, void* out) {
+  static_cast<const Handle*>(handle)->controller.take_prediction(static_cast<robot_controllers::Prediction*>(out));
+}
+
+// Prediction.predicted_state on a buffer rc_jtc_take_prediction wrote; returns 1 when `effects` was written.
+// Reads the buffer only, so any thread may ask it.
+int rc_jtc_prediction_predict(const void* prediction, double at_s, double* out_position, double* out_velocity,
+                              double* out_acceleration, robot_controllers::EffectsOut* effects) {
+  const robot_controllers::EffectsCall call;
+  static_cast<const robot_controllers::Prediction*>(prediction)
+      ->predicted_state(at_s, out_position, out_velocity, out_acceleration);
+  if (!call.any()) return 0;
+  call.write(effects);
+  return 1;
+}
+
+// After copying a prediction's bytes into another process: point its samplers of `tag` at that process's arrays.
+void rc_jtc_prediction_rebind(void* prediction, long long tag, const double* times, const double* positions,
+                              const double* velocities, const double* accelerations, const double* effort) {
+  static_cast<robot_controllers::Prediction*>(prediction)
+      ->rebind(tag, times, positions, velocities, accelerations, effort);
 }
 
 }  // extern "C"

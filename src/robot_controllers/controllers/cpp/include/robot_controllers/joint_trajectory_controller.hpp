@@ -7,8 +7,10 @@
 // measured position. On top of that, contract v2 (CONTRACT amendment 8): `submit` hands over the next
 // trajectory ahead of time, starting at a time on the active clock, checked and refused as data; one pending
 // slot, `cancel_pending`, `predicted_state`, `time_remaining_s`, a bounded backlog of events, and the opt-in
-// cross-fade of switching.hpp. tests/test_cpp_parity.py and tests/test_cpp_parity_submit.py hold it to the
-// Python law bit for bit, after every call.
+// cross-fade of switching.hpp. Amendment 14: per-trajectory path-tolerance windows (ToleranceWindow), dwell exits
+// (DwellExit: a rest that ends early when a caller's condition holds on the tick's signals) and a frozen
+// `Prediction`. tests/test_cpp_parity.py, tests/test_cpp_parity_submit.py and tests/test_cpp_parity_windows.py hold
+// it to the Python law bit for bit, after every call.
 //
 // WHY header-only and allocation-free: the same header runs inside a real-time control thread (the moteus
 // controller node in bam_ws) and behind the ctypes shim (jtc_capi.cpp). Storage is fixed capacity
@@ -61,6 +63,8 @@ enum class Refusal : int {
   kBadTrajectory = 6,
   kDeferredError = 7,  // the measured state raised while being read: the caller re-raises, nothing changed
   kFault = 8,          // the Python law would raise here (python_effects says what): nothing changed
+  kBadTolerance = 9,   // a malformed ToleranceWindow (amendment 14): the caller's words
+  kBadDwellExit = 10,  // a malformed DwellExit (amendment 14): the caller's words
 };
 
 // What a tick knows of the measured state the caller could not read in advance (the Python law reads it only
@@ -79,9 +83,30 @@ enum TickError : int {
   kTickStatePositions = -4, // its positions could not be read where the Python law reads them
   kTickFault = -5,          // the Python law raises here (python_effects says what)
   kTickHoldRaises = -6,     // aborted (status and worst joint set), and the hold could not be built: raise
+  kTickConditionRaised = -7, // a dwell exit's condition raised when asked (ConditionFn < 0): the caller re-raises
 };
 
-enum class EventKind : int { kActivated = 0, kReplaced = 1, kRefused = 2, kDone = 3, kAborted = 4 };
+// A trajectory's path-tolerance windows (Python `_Window`s, CONTRACT amendment 14), a view of the caller's rows:
+// row i is [start_s, end_s, checked (1 or 0), tolerance of each joint ...], `stride` = 3 + joints doubles. On the
+// trajectory's own clock; the first window holding t replaces the config's tolerance (checked 0: unchecked there).
+struct WindowsView {
+  const double* rows = nullptr;
+  std::size_t count = 0;
+  std::size_t stride = 0;
+};
+
+// A trajectory's dwell exits (Python `_Exit`s), a view of the caller's rows: row i is [start_s, end_s]. The
+// condition is the caller's, asked through ConditionFn with the trajectory's tag and the exit's index.
+struct ExitsView {
+  const double* rows = nullptr;
+  std::size_t count = 0;
+};
+
+// Asks the caller whether dwell exit `index` of trajectory `tag` holds on the tick's signals: 1 it holds (and
+// `text` is the caller's reference for the event's words), 0 not, < 0 it raised (the tick stops there).
+using ConditionFn = int (*)(void* context, long long tag, long long index, long long* text);
+
+enum class EventKind : int { kActivated = 0, kReplaced = 1, kRefused = 2, kDone = 3, kAborted = 4, kDwellEnded = 5 };
 
 // What an event's detail is made of; the caller spells it.
 enum class EventDetail : int {
@@ -92,6 +117,7 @@ enum class EventDetail : int {
   kAbortedBeforeSwitch = 4, // a pending trajectory dropped because the controller aborted
   kDroppedByReplace = 5,    // a pending trajectory dropped by replace_input
   kReplacedBy = 6,          // `ref`: the name of the submit that replaced the pending trajectory
+  kDwellEnded = 7,          // at `value` s, jumped to `limit` s; `ref`: the caller's words for the condition
 };
 
 struct Event {
@@ -104,10 +130,17 @@ struct Event {
   double clock_s = 0.0;  // the active clock when it happened
   double value = 0.0;
   double limit = 0.0;
+  int window = -1;  // kPathAbort: the tolerance window the abort was in (-1: the config's tolerance)
+  int pad = 0;
 };
 
 // What measured state a submit carries for the start check.
 enum class MeasuredMode : int { kNone = 0, kPositions = 1, kUnreadable = 2, kRaises = 3 };
+
+// What a submit's windows or dwell exits came to, resolved by the caller (amendment 14): none given, resolved,
+// malformed (refused with the caller's words), or raising (the caller re-raises, nothing changed). The law
+// applies them in the Python's order, after every other check.
+enum class ExtraMode : int { kNone = 0, kResolved = 1, kRefused = 2, kRaises = 3 };
 
 struct SubmitRequest {
   const Sampler* trajectory = nullptr;  // null: the caller found it bad (`bad_ref` names why)
@@ -122,6 +155,12 @@ struct SubmitRequest {
   const double* measured = nullptr;  // per joint in the trajectory's order (kPositions)
   long long text_ref = 0;            // the caller's text for a refusal (bad trajectory, unreadable state)
   long long detail_ref = 0;          // the reference a refused event's detail is stored under
+  ExtraMode windows_mode = ExtraMode::kNone;
+  WindowsView windows{};
+  long long windows_text = 0;  // kRefused: the words
+  ExtraMode exits_mode = ExtraMode::kNone;
+  ExitsView exits{};
+  long long exits_text = 0;
 };
 
 struct SubmitResult {
@@ -133,7 +172,86 @@ struct SubmitResult {
   double error = 0.0;
   double tolerance = 0.0;
   double clock_s = 0.0;  // the active clock the submit was checked against
+  int deferred = 0;      // kDeferredError: what raised (0 the measured state, 1 the windows, 2 the dwell exits)
+  int pad = 0;
 };
+
+// What `predicted_state` reads, frozen at one instant (Python `Prediction`, amendment 14): a value the caller
+// keeps and may ask from any thread while the controller moves on. Trivially copyable; its samplers are views
+// of the caller's arrays, which the caller keeps alive (and `rebind`s after a copy into another process).
+struct Prediction {
+  double clock_s = 0.0;
+  bool has_pending = false;
+  bool pending_has_at = false;
+  double pending_at_s = 0.0;
+  Sampler pending{};
+  Sampler active{};
+  FadeChain fade{};
+  bool hold_latched = false;
+  JointVector hold{};
+  std::size_t joints = 0;
+  double blend_s = 0.0;
+
+  void predicted_state(double at_s, double* position, double* velocity, double* acceleration) const;
+
+  void rebind(long long tag, const double* times, const double* positions, const double* velocities,
+              const double* accelerations, const double* effort) {
+    rebind_sampler(pending, tag, times, positions, velocities, accelerations, effort);
+    rebind_sampler(active, tag, times, positions, velocities, accelerations, effort);
+    for (FadeNode& node : fade.nodes) rebind_sampler(node.sampler, tag, times, positions, velocities, accelerations, effort);
+  }
+
+  static void rebind_sampler(Sampler& sampler, long long tag, const double* times, const double* positions,
+                             const double* velocities, const double* accelerations, const double* effort) {
+    if (sampler.tag != tag) return;
+    sampler.view.times = times;
+    sampler.view.positions = positions;
+    sampler.view.velocities = velocities;
+    sampler.view.effort = effort;
+    sampler.accelerations = accelerations;
+  }
+};
+
+namespace detail {
+
+// The cross-fade a switch at `switch_s` begins: none for the exact switch and after an abort (Python _fade_from).
+inline FadeChain fade_for_switch(const Sampler& active, const FadeChain& fade, double switch_s, double blend_s,
+                                 bool hold_latched) {
+  if (blend_s <= 0.0 || hold_latched) return FadeChain{};
+  return fade_from(active, fade, switch_s, blend_s);
+}
+
+inline void predicted(const Sampler& sampler, const FadeChain& fade, double time, double* position, double* velocity,
+                      double* acceleration) {
+  JointVector effort;
+  commanded_at(sampler, fade, 0, time, position, velocity, effort.data());
+  acceleration_commanded_at(sampler, fade, 0, time, acceleration);
+}
+
+}  // namespace detail
+
+// Python `Prediction.predicted_state`: the very code of JointTrajectoryController::predicted_state, on the
+// frozen values.
+inline void Prediction::predicted_state(double at_s, double* position, double* velocity, double* acceleration) const {
+  begin_law_call();
+  if (has_pending) {
+    const double switch_s = pending_has_at ? pending_at_s : clock_s;
+    if (at_s >= switch_s) {
+      const FadeChain chain = detail::fade_for_switch(active, fade, switch_s, blend_s, hold_latched);
+      detail::predicted(pending, chain, at_s - switch_s, position, velocity, acceleration);
+      return;
+    }
+  }
+  if (hold_latched) {
+    for (std::size_t joint = 0; joint < joints; ++joint) {
+      position[joint] = hold[joint];
+      velocity[joint] = 0.0;
+      acceleration[joint] = 0.0;
+    }
+    return;
+  }
+  detail::predicted(active, fade, at_s, position, velocity, acceleration);
+}
 
 class JointTrajectoryController {
  public:
@@ -205,14 +323,24 @@ class JointTrajectoryController {
     return tick_checked(measured_positions, dt, kStateReadable) >= 0;
   }
 
+  // The active trajectory's tolerance windows (Python: `path_tolerance=` of the constructor and replace_input,
+  // set right after the load that cleared them). A view: the rows stay the caller's.
+  void set_windows(const WindowsView& windows) { windows_ = windows; }
+
   // tick() for a caller that reads the measured state in advance and may fail to (`state`: StateRead bits):
   // returns 0, or a TickError at the very point the Python law raises, with what came before it done.
-  int tick_checked(const double* measured_positions, double dt, int state) {
+  // With signals (`has_signals`), a dwell exit whose window holds the clock asks `condition` (amendment 14).
+  int tick_checked(const double* measured_positions, double dt, int state, bool has_signals = false,
+                   ConditionFn condition = nullptr, void* context = nullptr) {
     begin_law_call();
     if (!valid_dt(dt) || !loaded_) return kTickBadDt;
     switched_ = false;
     double time = clock_.advance(dt);
     if (has_pending_ && !switch_if_due(&time)) return kTickFault;
+    if (exits_.count > 0 && has_signals && !hold_latched_ && condition != nullptr) {
+      const int ended = exit_dwell(&time, condition, context);
+      if (ended < 0) return ended;
+    }
     const Status before = status_;
     const int commanded = command_at(time, measured_positions, state);
     if (commanded < 0) return commanded;  // WHY no report_end: the Python tick raised before reporting
@@ -264,10 +392,7 @@ class JointTrajectoryController {
         }
       }
       if (reason == Refusal::kNone && request.measured_mode != MeasuredMode::kNone) {
-        if (request.measured_mode == MeasuredMode::kRaises) {
-          result->reason = static_cast<int>(Refusal::kDeferredError);
-          return false;
-        }
+        if (request.measured_mode == MeasuredMode::kRaises) return deferred(result, 0);
         if (request.measured_mode == MeasuredMode::kUnreadable) {
           reason = Refusal::kStartFarFromMeasured;
           detail = request.text_ref;
@@ -280,6 +405,17 @@ class JointTrajectoryController {
             fill(result, mismatch);
           }
         }
+      }
+      // Amendment 14, in the Python's order: the windows, then the dwell exits, each only once all else passed.
+      if (reason == Refusal::kNone && request.windows_mode == ExtraMode::kRaises) return deferred(result, 1);
+      if (reason == Refusal::kNone && request.windows_mode == ExtraMode::kRefused) {
+        reason = Refusal::kBadTolerance;
+        detail = request.windows_text;
+      }
+      if (reason == Refusal::kNone && request.exits_mode == ExtraMode::kRaises) return deferred(result, 2);
+      if (reason == Refusal::kNone && request.exits_mode == ExtraMode::kRefused) {
+        reason = Refusal::kBadDwellExit;
+        detail = request.exits_text;
       }
     }
     if (reason != Refusal::kNone) {
@@ -296,6 +432,8 @@ class JointTrajectoryController {
     pending_has_at_ = request.has_at;
     pending_at_s_ = request.at_s;
     pending_name_ = request.name;
+    pending_windows_ = request.windows_mode == ExtraMode::kResolved ? request.windows : WindowsView{};
+    pending_exits_ = request.exits_mode == ExtraMode::kResolved ? request.exits : ExitsView{};
     result->accepted = 1;
     return true;
   }
@@ -316,7 +454,7 @@ class JointTrajectoryController {
       const double switch_s = pending_has_at_ ? pending_at_s_ : clock_.time();
       if (at_s >= switch_s) {
         const FadeChain fade = fade_for_switch(switch_s);
-        predicted(pending_, fade, at_s - switch_s, position, velocity, acceleration);
+        detail::predicted(pending_, fade, at_s - switch_s, position, velocity, acceleration);
         return;
       }
     }
@@ -328,7 +466,23 @@ class JointTrajectoryController {
       }
       return;
     }
-    predicted(active_, fade_, at_s, position, velocity, acceleration);
+    detail::predicted(active_, fade_, at_s, position, velocity, acceleration);
+  }
+
+  // `predicted_state` frozen at this instant (Python `prediction()`, amendment 14): writes what it reads into
+  // `out`. Changes nothing; allocates nothing.
+  void take_prediction(Prediction* out) const {
+    out->clock_s = clock_.time();
+    out->has_pending = has_pending_;
+    out->pending_has_at = pending_has_at_;
+    out->pending_at_s = pending_at_s_;
+    out->pending = pending_;
+    out->active = active_;
+    out->fade = fade_;
+    out->hold_latched = hold_latched_;
+    out->hold = hold_;
+    out->joints = joints_;
+    out->blend_s = blend_s_;
   }
 
   // Seconds until the active trajectory is done (a blend still fading in included); 0 once done or aborted.
@@ -397,6 +551,18 @@ class JointTrajectoryController {
     for (FadeNode& node : fade_.nodes) point(node.sampler);
   }
 
+  // The same for the rows of trajectory `tag`'s tolerance windows and dwell exits (amendment 14).
+  void rebind_extras(long long tag, const double* windows, const double* exits) {
+    if (active_.tag == tag) {
+      windows_.rows = windows;
+      exits_.rows = exits;
+    }
+    if (pending_.tag == tag) {
+      pending_windows_.rows = windows;
+      pending_exits_.rows = exits;
+    }
+  }
+
   // The command of the last tick, one value per joint in the trajectory's order.
   const double* position() const { return position_.data(); }
   const double* velocity() const { return velocity_.data(); }
@@ -421,6 +587,9 @@ class JointTrajectoryController {
   // Set when the path tolerance aborted: the joint furthest off the path and its error (rad).
   int worst_joint() const { return worst_joint_; }
   double worst_error() const { return worst_error_; }
+  // ... the tolerance it broke there (rad) and the window it was in (-1: the config's tolerance).
+  double worst_limit() const { return abort_limit_; }
+  int abort_window() const { return abort_window_; }
 
  private:
   static LoadError check(const TrajectoryView& trajectory) {
@@ -438,9 +607,19 @@ class JointTrajectoryController {
     active_ = sampler;
     hold_latched_ = false;
     fade_.depth = 0;
+    windows_ = WindowsView{};  // windows and dwell exits belong to the trajectory they came with
+    exits_ = ExitsView{};
     worst_joint_ = -1;
     worst_error_ = 0.0;
+    abort_limit_ = 0.0;
+    abort_window_ = -1;
     status_ = Status::kRunning;
+  }
+
+  static bool deferred(SubmitResult* result, int what) {
+    result->reason = static_cast<int>(Refusal::kDeferredError);
+    result->deferred = what;
+    return false;
   }
 
   static bool fault(SubmitResult* result) {
@@ -457,15 +636,7 @@ class JointTrajectoryController {
 
   // The cross-fade a switch at `switch_s` begins: none for the exact switch and after an abort.
   FadeChain fade_for_switch(double switch_s) const {
-    if (blend_s_ <= 0.0 || hold_latched_) return FadeChain{};
-    return fade_from(active_, fade_, switch_s, blend_s_);
-  }
-
-  static void predicted(const Sampler& sampler, const FadeChain& fade, double time, double* position,
-                        double* velocity, double* acceleration) {
-    JointVector effort;
-    commanded_at(sampler, fade, 0, time, position, velocity, effort.data());
-    acceleration_commanded_at(sampler, fade, 0, time, acceleration);
+    return detail::fade_for_switch(active_, fade_, switch_s, blend_s_, hold_latched_);
   }
 
   // Switch to the pending trajectory on the tick whose clock crosses its at_s; `time` becomes the time to sample
@@ -482,6 +653,8 @@ class JointTrajectoryController {
     has_pending_ = false;
     activate(pending_);
     fade_ = fade;
+    windows_ = pending_windows_;  // on the new trajectory's clock, which starts here
+    exits_ = pending_exits_;
     // WHY the overshoot and not 0 (ARCHITECTURE D3): the trajectory's t = 0 is at_s, not the tick that
     // noticed, so the switch costs no timing error. From here the clock is the new trajectory's.
     clock_.set_time(late_s);
@@ -491,6 +664,34 @@ class JointTrajectoryController {
     emit(EventKind::kActivated, pending_name_, Refusal::kNone, EventDetail::kActivated, -1, 0, late_s);
     *time = late_s;
     return true;
+  }
+
+  // Python `_exit_dwell`: jump the clock to the end of the dwell it is in when that dwell's condition holds;
+  // capped at a pending switch time inside the span (that trajectory must start at its own t = 0). Returns 0, or
+  // the TickError where the Python's raises (the condition, or the switch's fade).
+  int exit_dwell(double* time, ConditionFn condition, void* context) {
+    const double now = *time;
+    for (std::size_t index = 0; index < exits_.count; ++index) {
+      const double start_s = exits_.rows[2 * index];
+      const double end_s = exits_.rows[2 * index + 1];
+      if (!(start_s - 1e-9 <= now && now < end_s - 1e-9)) continue;
+      long long text = 0;
+      int holds = 0;
+      {
+        const EffectsShield shield;  // whatever the caller does in it leaves this call's fault as it was
+        holds = condition(context, active_.tag, static_cast<long long>(index), &text);
+      }
+      if (holds < 0) return kTickConditionRaised;
+      if (holds == 0) continue;
+      double target = end_s;
+      if (has_pending_ && pending_has_at_ && now < pending_at_s_ && pending_at_s_ < target) target = pending_at_s_;
+      emit(EventKind::kDwellEnded, active_name_, Refusal::kNone, EventDetail::kDwellEnded, -1, text, now, target);
+      clock_.set_time(target);
+      if (has_pending_ && !switch_if_due(&target)) return kTickFault;
+      *time = target;
+      return 0;
+    }
+    return 0;
   }
 
   // Python `_command_at`: the hold, or the trajectory there with its end at rest and a fade mixed in, then
@@ -518,9 +719,23 @@ class JointTrajectoryController {
       fade_mix(fade_, 0, time, position_.data(), velocity_.data(), effort_.data());
       if (python_effects.fault != 0) return kTickFault;
     }
-    if (has_tolerance_) {
+    const double* tolerance = has_tolerance_ ? tolerance_.data() : nullptr;
+    int window = -1;
+    if (windows_.count > 0 && time + kEndToleranceS < active_.end_time) {
+      // WHY (Zach, 2026-12-03): a grasp-phase deviation is not a fault. The first window holding t replaces the
+      // config's tolerance; the hold after the end is back on the config's.
+      for (std::size_t index = 0; index < windows_.count; ++index) {
+        const double* row = windows_.rows + index * windows_.stride;
+        if (row[0] <= time && time < row[1]) {
+          tolerance = row[2] != 0.0 ? row + 3 : nullptr;
+          window = static_cast<int>(index);
+          break;
+        }
+      }
+    }
+    if (tolerance != nullptr) {
       if ((state & kStatePositionsOk) == 0) return (state & kStateCheckOk) != 0 ? kTickStatePositions : kTickStateCheck;
-      return guard(measured, state);
+      return guard(measured, state, tolerance, window);
     } else if ((state & kStateCheckOk) == 0) {
       return kTickStateCheck;
     }
@@ -530,7 +745,7 @@ class JointTrajectoryController {
   // Path tolerance: any joint off the path (or a NaN measurement) aborts and latches the hold. Returns 0, or the
   // TickError where the Python's raises: numpy in the subtraction (nothing aborted), or the hold it cannot build
   // (aborted, no hold, no event).
-  int guard(const double* measured, int state) {
+  int guard(const double* measured, int state, const double* tolerance, int window) {
     JointVector error{};
     std::array<bool, kMaxJoints> off_path{};
     bool any_off = false;
@@ -539,7 +754,7 @@ class JointTrajectoryController {
       const double difference = position_[joint] - measured[joint];
       flags |= np_flags(position_[joint], measured[joint], difference);
       error[joint] = std::fabs(difference);
-      off_path[joint] = !(error[joint] <= tolerance_[joint]);  // a NaN measurement counts as off the path
+      off_path[joint] = !(error[joint] <= tolerance[joint]);  // a NaN measurement counts as off the path
       any_off = any_off || off_path[joint];
     }
     report_numpy(kSitePathGuard, kNpSubtract, flags);  // np.abs(position - measured)
@@ -548,6 +763,8 @@ class JointTrajectoryController {
     const int worst = worst_of(joints_, error.data(), off_path.data());
     worst_joint_ = worst;
     worst_error_ = error[static_cast<std::size_t>(worst)];
+    abort_limit_ = tolerance[static_cast<std::size_t>(worst)];
+    abort_window_ = window;
     status_ = Status::kAborted;
     // WHY before the hold: the Python's _abort sets status and message, then builds the hold's ServoCommand.
     if ((state & kStateHoldRaises) != 0) return kTickHoldRaises;
@@ -568,9 +785,8 @@ class JointTrajectoryController {
     if (status_ == Status::kDone) {
       emit(EventKind::kDone, active_name_, Refusal::kNone, EventDetail::kDone, -1, 0, active_.end_time);
     } else if (status_ == Status::kAborted) {
-      const std::size_t worst = static_cast<std::size_t>(worst_joint_);
       emit(EventKind::kAborted, active_name_, Refusal::kNone, EventDetail::kPathAbort, worst_joint_, names_ref_,
-           worst_error_, tolerance_[worst]);
+           worst_error_, abort_limit_, abort_window_);
       if (has_pending_) {
         // WHY dropped: it was timed on a trajectory the arm has left; switching later would pull the arm off
         // its hold with nobody deciding to.
@@ -581,7 +797,7 @@ class JointTrajectoryController {
   }
 
   void emit(EventKind kind, long long name, Refusal reason, EventDetail detail, int joint = -1, long long ref = 0,
-            double value = 0.0, double limit = 0.0) {
+            double value = 0.0, double limit = 0.0, int window = -1) {
     Event event;
     event.kind = static_cast<int>(kind);
     event.reason = static_cast<int>(reason);
@@ -592,6 +808,7 @@ class JointTrajectoryController {
     event.clock_s = clock_.time();
     event.value = value;
     event.limit = limit;
+    event.window = window;
     if (event_count_ < kEventBacklog) {
       events_[(event_head_ + event_count_) % kEventBacklog] = event;
       ++event_count_;
@@ -613,6 +830,8 @@ class JointTrajectoryController {
   int active_input_ = 0;
   int worst_joint_ = -1;
   double worst_error_ = 0.0;
+  double abort_limit_ = 0.0;
+  int abort_window_ = -1;
   double blend_s_ = 0.0;
   long long active_name_ = 0;
   long long names_ref_ = 0;
@@ -628,6 +847,10 @@ class JointTrajectoryController {
   double pending_at_s_ = 0.0;
   long long pending_name_ = 0;
   Sampler pending_{};
+  WindowsView windows_{};
+  ExitsView exits_{};
+  WindowsView pending_windows_{};
+  ExitsView pending_exits_{};
   std::array<Event, kEventBacklog> events_{};
   std::size_t event_head_ = 0;
   std::size_t event_count_ = 0;
