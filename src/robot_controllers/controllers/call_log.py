@@ -2,9 +2,9 @@
 
 WHY (Zach, 2026-12-02): one line switches a robot stack between Python and C++, and his test is "for the same
 inputs we get the same outputs, and its faster". A seeded sim run is deterministic, but its event files cannot see
-a 1-ULP change in a command. So a proxy around the controller's Python-facing object writes one line per call, and
-the same Python code writes the log whichever language is inside: two runs are the same when their logs are
-byte-identical apart from comment lines.
+a 1-ULP change in a command. So a proxy around the controller's Python-facing object writes one line per call (but
+none for a drain_events that hands back nothing, see CallLogWriter.call), and the same Python code writes the log
+whichever language is inside: two runs are the same when their logs are byte-identical apart from comment lines.
 
     with logged(controller, "run.log") as jtc:          # use `jtc` wherever `controller` was used
         ...
@@ -35,6 +35,8 @@ from typing import Any
 
 import numpy as np
 
+# WHY not __doc__: under `python -OO` every docstring is None, and the command line must still start.
+DESCRIPTION = "A text log of every call that crosses a controller's boundary, inputs and outputs, to the last bit."
 READABLE_STATE = ("status", "clock_s", "time_s", "active", "active_name", "time_remaining_s", "pending")
 TRAJECTORY_ARRAYS = ("t", "positions", "velocities", "accelerations", "effort")
 ANSWERED_DIFFERENTLY = "the controller answered differently to identical inputs"
@@ -145,7 +147,12 @@ def trajectory_parts(item: Any, where: str = "") -> Iterator[tuple[str, Any]]:
 
 def trajectory_digest(trajectory: Any) -> str:
     """16 hex digits of sha256 over the float64 bytes of every array (with its shape) and the text of every
-    trigger and branch, nested."""
+    trigger and branch, nested.
+
+    Every numeric array is cast to float64 before it is hashed, so an int or float32 array holding the same values
+    as a float64 one has the same digest. WHY: the controllers' laws compute in float64, so those are the same
+    trajectory to them; a dtype that changes a value (float32 rounding) changes the digest through the value.
+    """
     digest = hashlib.sha256()
     for label, value in trajectory_parts(trajectory):
         digest.update(label.encode() + b"=")
@@ -223,6 +230,7 @@ class CallLogWriter:
         self.calls[name] += 1
         describe = self.describe_trajectory
         written = [text_of(argument, describe) for argument in arguments]
+        # WHY sorted: the same call spelt with its keywords in another order is the same call, and one line.
         written += [f"{key}={text_of(named[key], describe)}" for key in sorted(named)]
         inputs = f"{name}#{number}({', '.join(written)})"
         try:
@@ -249,7 +257,8 @@ _PROXY_OWN = frozenset({"close", "__class__", "__enter__", "__exit__"})
 
 
 class LoggedController:
-    """A proxy that delegates everything to the controller inside and writes one line per public method call.
+    """A proxy that delegates everything to the controller inside and writes one line per public method call
+    (none for an empty drain_events).
 
     Only calls made from OUTSIDE are lines: the controller's calls on itself (splice calling predicted_state)
     run on the real object, never through the proxy, as a C++ core never makes them through Python. Attribute
@@ -348,14 +357,14 @@ def logged(
 
 @dataclass(frozen=True)
 class Difference:
-    """Where two logs part. `line_number` counts lines of log A (comments included), `line_number_b` of log B;
+    """Where two logs part. `line_number_a` counts lines of log A (comments included), `line_number_b` of log B;
     a line is None where that log has already ended."""
 
-    line_number: int
+    line_number_a: int
+    line_number_b: int
     line_a: str | None
     line_b: str | None
     verdict: str
-    line_number_b: int
 
 
 def call_entries(path: str | Path) -> tuple[list[tuple[int, str]], int]:
@@ -364,11 +373,46 @@ def call_entries(path: str | Path) -> tuple[list[tuple[int, str]], int]:
     return [(number, line) for number, line in enumerate(lines, start=1) if not line.startswith("#")], len(lines)
 
 
+OPENING_BRACKETS = "([{"
+CLOSING_BRACKETS = ")]}"
+QUOTES = "'\""
+
+
+def inputs_part(line: str) -> str:
+    """`name#N(inputs)` of a line: everything up to the bracket that closes the call.
+
+    WHY not the first " -> ": an input can be a string that holds " -> " (or a bracket). The written inputs are
+    reprs, so a quote opens a string that runs to the same quote not escaped by a backslash; brackets outside
+    strings nest. A line that does not scan (it was not written by this module) falls back to the first arrow.
+    """
+    start = line.find("(")
+    depth, quote, index = 0, "", max(start, 0)
+    while start >= 0 and index < len(line):
+        character = line[index]
+        if quote:
+            if character == "\\":
+                index += 1  # the escaped character cannot end the string
+            elif character == quote:
+                quote = ""
+        elif character in QUOTES:
+            quote = character
+        elif character in OPENING_BRACKETS:
+            depth += 1
+        elif character in CLOSING_BRACKETS:
+            depth -= 1
+            if depth == 0:
+                if line.startswith(ARROW, index + 1):
+                    return line[: index + 1]
+                break
+        index += 1
+    return line.split(ARROW, 1)[0]
+
+
 def verdict_for(line_a: str | None, line_b: str | None) -> str:
     if line_a is None or line_b is None:
         ended = "A" if line_a is None else "B"
         return f"log {ended} ends here while the other goes on (a run cut short, or one that made more calls)"
-    if line_a.split(ARROW, 1)[0] == line_b.split(ARROW, 1)[0]:
+    if inputs_part(line_a) == inputs_part(line_b):
         return ANSWERED_DIFFERENTLY
     return INPUTS_ALREADY_DIFFER
 
@@ -380,12 +424,12 @@ def compare(path_a: str | Path, path_b: str | Path) -> Difference | None:
     entries_a, length_a = call_entries(path_a)
     entries_b, length_b = call_entries(path_b)
     if not entries_a and not entries_b:
-        return Difference(1, None, None, "neither log has a call in it: there is nothing to compare", 1)
+        return Difference(1, 1, None, None, "neither log has a call in it: there is nothing to compare")
     for index in range(max(len(entries_a), len(entries_b))):
         number_a, line_a = entries_a[index] if index < len(entries_a) else (length_a + 1, None)
         number_b, line_b = entries_b[index] if index < len(entries_b) else (length_b + 1, None)
         if line_a != line_b:
-            return Difference(number_a, line_a, line_b, verdict_for(line_a, line_b), number_b)
+            return Difference(number_a, number_b, line_a, line_b, verdict_for(line_a, line_b))
     return None
 
 
@@ -396,7 +440,7 @@ def summary(path: str | Path) -> tuple[Counter[str], int]:
 
 
 def main(arguments: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="python -m robot_controllers.controllers.call_log", description=__doc__.split("\n")[0])
+    parser = argparse.ArgumentParser(prog="python -m robot_controllers.controllers.call_log", description=DESCRIPTION)
     commands = parser.add_subparsers(dest="command", required=True)
     compare_command = commands.add_parser("compare", help="exit 0 when two logs are the same apart from comments, else 1")
     compare_command.add_argument("log_a", type=Path)
@@ -419,7 +463,7 @@ def main(arguments: list[str] | None = None) -> int:
         calls = len(call_entries(options.log_a)[0])
         print(f"same: {calls} calls, byte-identical apart from comment lines")
         return 0
-    print(f"different at line {difference.line_number} of A (line {difference.line_number_b} of B): {difference.verdict}")
+    print(f"different at line {difference.line_number_a} of A, line {difference.line_number_b} of B: {difference.verdict}")
     print(f"  A: {difference.line_a}")
     print(f"  B: {difference.line_b}")
     if difference.line_a is not None and difference.line_b is not None:

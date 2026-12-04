@@ -1,0 +1,180 @@
+{
+ "uptime_before": "15:07:52 up 4 days,  9:37,  1 user,  load average: 44.36, 55.35, 64.85",
+ "ticks": 20000,
+ "repeats": 5,
+ "seed": 20261202,
+ "JointTrajectoryController": {
+  "python": {
+   "best_repeat": {
+    "tick": {
+     "calls": 20000,
+     "median_ns": 25779.0,
+     "p99_ns": 98239.39999999978,
+     "max_ns": 7855544
+    },
+    "predicted_state": {
+     "calls": 200,
+     "median_ns": 28299.0,
+     "p99_ns": 60345.099999999955,
+     "max_ns": 210462
+    },
+    "submit": {
+     "calls": 200,
+     "median_ns": 60515.5,
+     "p99_ns": 104617.71999999994,
+     "max_ns": 132333
+    }
+   },
+   "spread_over_repeats": {
+    "tick": {
+     "median_ns_min": 25779.0,
+     "median_ns_max": 31089.0
+    },
+    "predicted_state": {
+     "median_ns_min": 24597.0,
+     "median_ns_max": 30408.0
+    },
+    "submit": {
+     "median_ns_min": 53312.0,
+     "median_ns_max": 64708.5
+    }
+   }
+  },
+  "cpp": {
+   "best_repeat": {
+    "tick": {
+     "calls": 20000,
+     "median_ns": 23785.0,
+     "p99_ns": 58616.009999999354,
+     "max_ns": 15497459
+    },
+    "predicted_state": {
+     "calls": 200,
+     "median_ns": 14382.0,
+     "p99_ns": 106544.49999999761,
+     "max_ns": 448406
+    },
+    "submit": {
+     "calls": 200,
+     "median_ns": 62644.5,
+     "p99_ns": 276749.68999999994,
+     "max_ns": 692433
+    }
+   },
+   "spread_over_repeats": {
+    "tick": {
+     "median_ns_min": 23785.0,
+     "median_ns_max": 32953.0
+    },
+    "predicted_state": {
+     "median_ns_min": 14382.0,
+     "median_ns_max": 19222.0
+    },
+    "submit": {
+     "median_ns_min": 62644.5,
+     "median_ns_max": 77428.0
+    }
+   }
+  },
+  "outputs_identical_bit_for_bit": true,
+  "speedup_median": {
+   "tick": 1.0838343493798612,
+   "predicted_state": 1.9676679182311223,
+   "submit": 0.9660145743042087
+  }
+ },
+ "uptime_after_jtc": "15:08:05 up 4 days,  9:37,  1 user,  load average: 43.45, 54.62, 64.46",
+ "BranchingJointTrajectoryController": {
+  "python": {
+   "best_repeat": {
+    "tick": {
+     "calls": 20000,
+     "median_ns": 27032.0,
+     "p99_ns": 101835.79999999987,
+     "max_ns": 12122234
+    },
+    "predicted_state": {
+     "calls": 200,
+     "median_ns": 20063.5,
+     "p99_ns": 64687.82999999975,
+     "max_ns": 567654
+    },
+    "splice": {
+     "calls": 200,
+     "median_ns": 55205.0,
+     "p99_ns": 82332.51,
+     "max_ns": 87266
+    }
+   },
+   "spread_over_repeats": {
+    "tick": {
+     "median_ns_min": 27032.0,
+     "median_ns_max": 29571.5
+    },
+    "predicted_state": {
+     "median_ns_min": 19843.0,
+     "median_ns_max": 21366.0
+    },
+    "splice": {
+     "median_ns_min": 55205.0,
+     "median_ns_max": 62314.0
+    }
+   }
+  },
+  "cpp": {
+   "best_repeat": {
+    "tick": {
+     "calls": 20000,
+     "median_ns": 26430.0,
+     "p99_ns": 80966.79999999971,
+     "max_ns": 25173532
+    },
+    "predicted_state": {
+     "calls": 200,
+     "median_ns": 28905.0,
+     "p99_ns": 42744.91999999994,
+     "max_ns": 111403
+    },
+    "splice": {
+     "calls": 200,
+     "median_ns": 72854.0,
+     "p99_ns": 537847.889999992,
+     "max_ns": 5045607
+    }
+   },
+   "spread_over_repeats": {
+    "tick": {
+     "median_ns_min": 26430.0,
+     "median_ns_max": 29847.5
+    },
+    "predicted_state": {
+     "median_ns_min": 28284.0,
+     "median_ns_max": 29406.0
+    },
+    "splice": {
+     "median_ns_min": 70650.0,
+     "median_ns_max": 75038.5
+    }
+   }
+  },
+  "outputs_identical_bit_for_bit": true,
+  "speedup_median": {
+   "tick": 1.0227771471812335,
+   "predicted_state": 0.6941186645909012,
+   "splice": 0.7577483734592473
+  }
+ },
+ "uptime_after_branching": "15:08:19 up 4 days,  9:37,  1 user,  load average: 58.74, 57.71, 65.33",
+ "one_off": {
+  "JointTrajectoryController": {
+   "first_use_compile_s": 2.1055614670040086,
+   "load_with_warm_cache_s": 0.0016127109993249178
+  },
+  "BranchingJointTrajectoryController": {
+   "first_use_compile_s": 4.0974077269784175,
+   "load_with_warm_cache_s": 0.0009812650387175381
+  }
+ },
+ "one_off_cache": "/archive/datasets/pick_bt/cpp_switch/controllers/seal/empty_cache_898_9_r5",
+ "uptime_end": "15:08:27 up 4 days,  9:38,  1 user,  load average: 58.04, 57.58, 65.25"
+}

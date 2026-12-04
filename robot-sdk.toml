@@ -134,3 +134,19 @@ symbol = "robot_controllers.controllers.branching_jtc.BranchingJointTrajectoryCo
 place = "mind.controllers"
 name = "Force admittance controller (a set force along one axis, position on the rest)"
 symbol = "robot_controllers.controllers.cartesian_admittance.CartesianAdmittanceController"
+
+# The language line (robot_msgs.language; CONTRACT amendment 13): one row per controller that has a C++ twin.
+# Asked "cpp", the line builds the twin when a parity test names both sides and cpp_available answers "";
+# otherwise the Python reference runs and the row says why.
+
+[[implementations]]
+python        = "robot_controllers.controllers.joint_trajectory:JointTrajectoryController"
+cpp           = "robot_controllers.controllers.joint_trajectory_cpp:JointTrajectoryControllerCpp"
+cpp_available = "robot_controllers.controllers.joint_trajectory_cpp:cpp_available"
+parity        = "tests/test_cpp_parity*.py"
+
+[[implementations]]
+python        = "robot_controllers.controllers.branching_jtc:BranchingJointTrajectoryController"
+cpp           = "robot_controllers.controllers.branching_jtc_cpp:BranchingJointTrajectoryControllerCpp"
+cpp_available = "robot_controllers.controllers.branching_jtc_cpp:cpp_available"
+parity        = "tests/test_cpp_parity*.py"

@@ -11,7 +11,7 @@ What these tests call, and so what the module has to offer:
 
     logged(controller, path, *, sidecar=None, readable_state=<the seven names below>) -> proxy
         the proxy delegates everything; it also has close() and works as a context manager
-    compare(path_a, path_b) -> None | a difference with .line_number .line_a .line_b .verdict
+    compare(path_a, path_b) -> None | a difference with .line_number_a .line_number_b .line_a .line_b .verdict
     python -m robot_controllers.controllers.call_log compare A B        exit 0 = same, 1 = different
     python -m robot_controllers.controllers.call_log summary A
 
@@ -343,6 +343,12 @@ class StandIn:
         events, self.events = self.events, []
         return events
 
+    def weigh(self, mass_kg: float = 0.0, scale: float = 1.0) -> float:
+        return mass_kg * scale
+
+    def ask_about(self, question: str) -> Any:
+        return self.answer
+
 
 class StandInReportingPending(StandIn):
     """The stand-in, with one more readable state."""
@@ -561,7 +567,7 @@ def test_one_ulp_on_one_joint_of_one_command_is_found_at_that_ticks_line_as_the_
     difference = call_log().compare(plain, mutated)
     assert difference is not None
     line_number = ULP_TICK + 2  # line 1 is the comment, ticks 0 .. ULP_TICK - 1 are lines 2 .. ULP_TICK + 1
-    assert difference.line_number == line_number
+    assert difference.line_number_a == line_number
     assert difference.line_a == lines_of(plain)[line_number - 1]
     assert difference.line_b == lines_of(mutated)[line_number - 1]
     assert difference.line_a.startswith(f"tick#{ULP_TICK}(")
@@ -580,7 +586,7 @@ def test_one_ulp_on_one_ticks_measured_state_is_found_at_that_ticks_line_as_inpu
     plain, shifted = logs["plain"].log, logs["one_ulp_measured"].log
     difference = call_log().compare(plain, shifted)
     assert difference is not None
-    assert difference.line_number == ULP_TICK + 2
+    assert difference.line_number_a == ULP_TICK + 2
     assert difference.line_a == lines_of(plain)[ULP_TICK + 1] and difference.line_b == lines_of(shifted)[ULP_TICK + 1]
     assert inputs_of(difference.line_a) != inputs_of(difference.line_b)
     assert output_of(difference.line_a) == output_of(difference.line_b)  # the controller did answer the same
@@ -606,7 +612,7 @@ def test_compare_says_what_a_byte_comparison_of_the_lines_that_are_not_comments_
     cut_short = folder / "cut_short.log"
     cut_short.write_text("\n".join(lines[:400]) + "\n")
     stopped = compare(plain, cut_short)
-    assert stopped is not None and stopped.line_number == 401
+    assert stopped is not None and stopped.line_number_a == 401
     assert compare(cut_short, plain) is not None
     # Nor is a log with no call in it, or no log at all.
     only_the_comment, empty = folder / "only_the_comment.log", folder / "empty.log"
@@ -633,7 +639,7 @@ def test_a_controller_that_reports_a_state_the_other_does_not_is_a_difference_un
     assert "pending=None" in state_of(call_lines(with_pending)[0])
     assert "pending" not in state_of(call_lines(without)[0])
     difference = compare(without, with_pending)
-    assert difference is not None and difference.line_number == 2
+    assert difference is not None and difference.line_number_a == 2
     assert ANSWERED_DIFFERENTLY in difference.verdict
     both = ("status", "clock_s")
     narrowed = nudged_twice(StandInReportingPending, "with_pending_narrowed", readable_state=both)
@@ -676,7 +682,7 @@ def test_python_and_cpp_logs_of_the_same_tick_only_run_compare_equal_and_each_na
     ) as proxy:
         tick_only_run(proxy, SEED)
     difference = compare(logs["python"], mutated)
-    assert difference is not None and difference.line_number == ULP_TICK + 2
+    assert difference is not None and difference.line_number_a == ULP_TICK + 2
     assert ANSWERED_DIFFERENTLY in difference.verdict
 
 
@@ -1215,3 +1221,82 @@ def test_logging_a_2000_tick_run_costs_under_20_ms_a_call_at_the_95th_percentile
         print("\n" + report)
     assert logged_ms <= LOADED_COST_LIMIT_MS, report
     assert mean_ms <= LOADED_COST_LIMIT_MS, report
+
+
+# === 11. the four follow-ups of the independent check ====================================================
+
+
+def test_keyword_arguments_are_written_in_sorted_order_whatever_order_the_caller_wrote_them_in(folder):
+    """WHY sorted: Python's caller and a C++ adapter's caller may spell the same call with its keywords in another
+    order, and the same call must be the same line."""
+    proxy, _, log = stand_in_log(folder)
+    proxy.weigh(mass_kg=2.0, scale=3.0)
+    proxy.weigh(scale=3.0, mass_kg=2.0)
+    proxy.close()
+    first, second = call_lines(log)
+    assert first.replace("weigh#0(", "weigh#(", 1) == second.replace("weigh#1(", "weigh#(", 1)
+    assert arguments_of(first) == f"mass_kg={(2.0).hex()}, scale={(3.0).hex()}"
+
+
+def test_a_difference_names_the_line_of_each_log_side_by_side_and_the_command_line_prints_both(folder):
+    call_log_module = call_log()
+    names = [field.name for field in dataclasses.fields(call_log_module.Difference)]
+    assert names[:2] == ["line_number_a", "line_number_b"], names
+    proxy, _, log_a = stand_in_log(folder, "a")
+    proxy.nudge(1.0)
+    proxy.nudge(2.0)
+    proxy.close()
+    lines = lines_of(log_a)
+    log_b = folder / "b.log"  # one comment more before the calls, and the second call answered differently
+    log_b.write_text("\n".join([lines[0], "# a note", lines[1], lines[2].replace(" -> ", " -> 0x0p+0 ~", 1)]) + "\n")
+    difference = call_log_module.compare(log_a, log_b)
+    assert difference is not None
+    assert (difference.line_number_a, difference.line_number_b) == (3, 4)
+    printed = run_cli("compare", log_a, log_b)
+    assert printed.returncode == 1, printed.stdout + printed.stderr
+    assert "line 3 of A" in printed.stdout and "line 4 of B" in printed.stdout, printed.stdout
+
+
+@pytest.mark.parametrize(
+    "question",
+    ["a -> b", "(a -> b", "a ) -> b", "it's a -> b"],
+    ids=["arrow", "arrow_after_an_open_bracket", "arrow_after_a_close_bracket", "arrow_after_a_quote"],
+)
+def test_an_input_that_itself_holds_an_arrow_still_gets_the_right_verdict(folder, question):
+    """The arrow that parts inputs from output is the one after the call's closing bracket, not the first one."""
+    compare = call_log().compare
+
+    def asked(name: str, question_asked: str, answer: Any) -> Path:
+        proxy, stand_in, log = stand_in_log(folder, name)
+        stand_in.answer = answer
+        proxy.ask_about(question_asked)
+        proxy.close()
+        return log
+
+    same_question = compare(asked("yes", question, "yes"), asked("no", question, "no"))
+    assert same_question is not None and ANSWERED_DIFFERENTLY in same_question.verdict, same_question
+    other_question = compare(asked("b", question, "yes"), asked("c", question[:-1] + "c", "yes"))
+    assert other_question is not None and INPUTS_ALREADY_DIFFER in other_question.verdict, other_question
+
+
+def test_the_command_line_runs_under_python_dash_OO_where_docstrings_are_gone(folder):
+    proxy, _, log = stand_in_log(folder)
+    proxy.nudge(1.0)
+    proxy.close()
+    result = run_python(["-OO", "-m", "robot_controllers.controllers.call_log", "summary", str(log)])
+    assert result.returncode == 0, result.stderr
+    assert re.search(r"(?m)^nudge\s+1$", result.stdout), result.stdout
+    help_text = run_python(["-OO", "-m", "robot_controllers.controllers.call_log", "--help"])
+    assert help_text.returncode == 0, help_text.stderr
+
+
+def test_the_trajectory_digest_is_over_the_values_as_float64_so_the_dtype_they_came_in_does_not_count(folder):
+    """What the module docstring of trajectory_digest says: the laws compute in float64, so an int or float32
+    array with the same values is the same trajectory to them, and has the same digest."""
+    digest = call_log().trajectory_digest
+    nominal = pick_plan().trajectory
+    whole = np.round(np.array(nominal.positions, dtype=float))
+    as_float64, as_int, as_float32 = (
+        nominal.replace(positions=whole.astype(kind)) for kind in (np.float64, np.int64, np.float32)
+    )
+    assert digest(as_float64) == digest(as_int) == digest(as_float32)

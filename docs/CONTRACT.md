@@ -1059,8 +1059,10 @@ at the boundary, an abort dropping the pending trajectory, and the two differenc
 cases (overlapping fades and their bound, the prediction during a fade, aborts and the pending slot) are
 `tests/test_joint_trajectory_submit.py`.
 
+> **Two amendments numbered 9 (merged 2026-12-04).** Two branches each added an "Amendment 9" on 2026-12-02. The touch ladder's is **Amendment 9T** below; the C++ twin series keeps 9 to 13, the numbers its code and tests cite. Nothing in either was changed by the merge.
 
-## Amendment 9 (2026-12-02: a trajectory that carries stiffness, its controller, and the five-bar touch ladder; additive; ruler written before the build)
+
+## Amendment 9T (2026-12-02: a trajectory that carries stiffness, its controller, and the five-bar touch ladder; additive; ruler written before the build)
 
 Zach, 2026-12-02 (Daily Note, "Turning off the descent guard"): *"Concretely I think this is just about having another
 controller we can use beside the JTC. And then we can have JointTrajectory Type that aloows for these stiffness
@@ -1695,3 +1697,224 @@ ledger) skip when `STUDY_ROUND >= 2` and name their replacement; the rest run on
 6. **The hold after a trip** uses the deployed gains at the measured position; the real hold may keep the descent's
    gains file. A press with the arm's own weight on an item is then released only by the lift (G4's 0.2 s may need the
    lift sooner than the real 0.2 s hold allows: a finding, if so).
+
+## Amendment 9 (2026-12-02: the C++ twin speaks contract v2; additive)
+
+Zach, 2026-12-02: "For me success here looks like its the same. for the same inputs we get the same outputs, and its
+faster!" Amendment 8 item 8 left the C++ twin on the law of §2; this amendment extends it. `JointTrajectoryControllerCpp`
+now has the whole surface of `JointTrajectoryController`: `submit` (refusals as data, the same `Submission`, the same
+detail text), `cancel_pending`, `predicted_state` (the same `PredictedState`), `time_remaining_s`, `pending`,
+`drain_events` (the same `TrajectoryEvent`s, newest 1024 kept), `active_name` and the opt-in blend bounded at
+`MAX_FADES`. Everything else of amendment 2 holds.
+
+1. **The ruler.** `tests/parity_kit.py` and `tests/test_cpp_parity_submit.py` (committed before the port, `33b1830`,
+   read-only to it) record seeded scenarios on the Python class and replay the very same calls on the twin; after every
+   call the two transcript lines must be equal with every float written by `float.hex()` (types, exceptions and
+   messages included). 259 cases pass, also with `PARITY_TOLERANCE=0` and with `PARITY_PROOF_DIR` set (the proof files
+   byte-identical).
+2. **What lives where.** The C++ law owns every piece of tick-path state: the clock, the active trajectory, the hold, the
+   pending submission, the fade chain and the event backlog (`cpp/include/robot_controllers/joint_trajectory_controller.hpp`).
+   The switching helpers of `controllers/_switching.py` are `switching.hpp` (with `sampling.hpp` under it), so the
+   branching controller's port includes the same code. The ctypes adapter runs only the argument checks that need no
+   controller state, with the Python helpers themselves (`TrajectorySampler`, `per_joint`, `JointSelector`,
+   `check_dt`), so a refusal raises or reads exactly as the Python's; it keeps the trajectory objects alive while the
+   law reads them (by an integer tag) and spells names, messages and event details from the numbers and integer
+   references the law keeps. No allocation, lock or I/O in a C++ tick: a fade chain is at most 4 nodes of fixed
+   capacity, the backlog a ring of 1024.
+3. **The C ABI only grows.** Every v1 symbol keeps its signature and `rc_jtc_abi_version()` stays 1; the v2 functions
+   are added beside them and `rc_jtc_features()` returns 2 (the adapter refuses a library without it). The header's v1
+   calls (`load`, `replace_input`, `tick` and the readers) keep their signatures for the bam_ws moteus controller node;
+   `JointTrajectoryController` grew (the event ring is about 56 KB), so hold it on the heap, not a small RT stack.
+4. **One fix the ruler found.** The path-abort's choice of joint follows numpy's `nan_to_num`, which maps NaN to inf
+   and inf to the largest finite double: a NaN joint outranks an infinite one (the v1 twin tied them).
+5. **Faster where the law is the cost.** Measured on this machine, six joints (2026-12-02, one run; the Python
+   numbers move by 10-20 % between runs): the law alone is about 0.5 us a tick (1.3 us with four fades running)
+   against 14 us for the Python tick. Through the adapter a plain tick is only a little faster (12.6 us against
+   14.4 us), because building the `ServoCommand` (about 9 us, which the Python pays too) and the ctypes call dominate;
+   a submit every tick with four fades costs about 32 us against 178 us, and `predicted_state` 3 us against 7 to 9 us.
+   The whole speed shows when a C++ caller drives the header directly.
+
+## Amendment 10 (2026-12-02: the branching JTC in C++; additive)
+
+Zach, 2026-12-02: "With 1 click I want to be able to switch between running the code stack in cpp or python." The pick
+loop's controller, `BranchingJointTrajectoryController` (pick loop v1 contract C1), gets its C++ twin:
+`robot_controllers.controllers.branching_jtc_cpp.BranchingJointTrajectoryControllerCpp`, the same constructor and the
+whole public surface (`load`, `replace_input`, `splice`, `arm_branch`, `disarm`, `predicted_state`, `predicted_accel`,
+`tick(state, dt, signals)`, `drain_events`, `diagnostics`, `clock_s`, `active`, `status`, `message`, `time_s`,
+`active_input`, `trajectory`). It takes the Python module's own `Trigger` and `Branch` (callable guards included) and the
+robot_msgs `ConditionalJointTrajectory` / `TrajectoryBranch` messages, returns its `ControllerEvent`s and raises its
+`SpliceError`. Everything of amendments 2 and 9 holds.
+
+1. **The ruler.** `tests/test_cpp_parity_branching.py` (committed before the port, `33b1830`, read-only to it): 252
+   seeded scenarios in 15 families (triggers, branches by signals and by the measured state, nested branches, cascades
+   of switches in one late tick, splices accepted and refused, starts exactly on the continuity tolerance and one float
+   past it, the path-tolerance abort, 1 to 64 joints), plus the surface. After every call the two transcript lines are
+   equal with every float written by `float.hex()`, the guards each call ran (which, in what order, with what state and
+   signals) included. All pass, also with `PARITY_PROOF_DIR` set.
+2. **What lives where.** The C++ law (`cpp/include/robot_controllers/branching_joint_trajectory_controller.hpp`, on the
+   JTC's `sampling.hpp` and `switching.hpp`) owns every piece of tick-path state and makes every decision a tick makes:
+   the clock and controller time, the active segment and its pending triggers and branches, the pending splice with the
+   names it replaced, the hold and the events. The adapter owns words and Python objects. A plan reaches the law as
+   data through staging calls (each trajectory by tag, each name, trigger and branch as an integer reference, each
+   joint-name tuple as an interned id), and the law checks it (the continuity checks, in the Python's order) and adopts
+   it on `load`, `splice` or `arm_branch`. A guard stays a Python callable: the law asks it through a callback with the
+   branch's reference and the adapter calls it with the tick's own state and signals, so the order and number of guard
+   calls are the Python law's. The adapter runs only the stateless checks with the Python helpers themselves
+   (`_unpack`, `TrajectorySampler`, `per_joint`, `check_dt`, `JointSelector`) and hands their failures to the law, which
+   says when in its order of checks each is raised.
+3. **No allocation, lock or I/O in a C++ tick.** Plans are allocated when staged and freed (unreachable ones) on the next
+   `load`, `splice` or `arm_branch`; the pending-branch lists are reserved for the largest list a tick can switch to;
+   events go to a ring of 8192 and their name lists to a ring of 65536 entries. The Python law's event list is
+   unbounded, so the adapter moves events out whenever the law reports the rings half full; only a single tick that
+   fires more than 4096 events would lose the oldest.
+4. **Its own library.** `cpp/branching_jtc_capi.cpp` builds `librobot_controllers_bjtc-<hash>.so` (on first use, into the
+   same cache; `$ROBOT_CONTROLLERS_BJTC_LIB` overrides), so the JTC's C ABI is untouched. `rc_bjtc_abi_version()` is 1.
+5. **Speed** (this machine, six joints, one run): the law is about 0.6 us a tick (clock reads included) against about
+   9 us of Python law; through the adapter a tick costs about 15 to 18 us against 18 to 56 us, because the
+   `ServoCommand` both build costs about 12 us. `predicted_state` takes about 10 us against 12 to 22 us, a splice about
+   17 to 22 us against 26 to 36 us. As with the JTC, the whole speed shows when a C++ caller drives the header.
+6. **What the ruler cannot tell apart** (a mutation check left these alive, each equivalent on every reachable state the
+   scenarios build): the non-inclusive crossing test after a tick, `processed_to` after a decision, and sampling a
+   candidate's start held or not (they differ only for a one-sample splice or branch, which no scenario reaches past
+   its joint-name check). The C++ follows the Python there line by line.
+
+## Amendment 11 (2026-12-02: the C++ twins after breaker round 1; additive)
+
+Two independent breakers (`tests/test_cpp_parity_fuzz_numeric.py`, `tests/test_cpp_parity_fuzz_sequences.py`, read-only
+to the port) found where the twins of amendments 9 and 10 still differed from the Python laws, all at edges. Each is
+now the Python's behaviour:
+
+1. **What the Python law does beside its numbers is the twin's too.** `sampling.hpp` keeps a per-thread record
+   (`PythonEffects`): where the Python would raise (`IndexError` out of the sampler's bisect at a NaN time, e.g.
+   `predicted_state(nan)` or `inf - inf` once the clock has overflowed; `ZeroDivisionError` / `OverflowError` of
+   `curvature / blend_s**2` for a blend under about 1.5e-162 s or over about 1.34e154 s) and which numpy ufunc calls
+   would warn (overflow, invalid value, divide by zero; "scalar ..." for numpy scalars), in the Python's order. The
+   C ABI hands each call's record back (`EffectsOut`, `EffectsCall` keeps nested calls apart) and the adapters warn or
+   raise from it under `numpy.geterr()`, so `python -W error` and `numpy.seterr(all="raise")` raise on both. Underflow
+   is not tracked (numpy ignores it by default).
+2. **The state is read where the Python reads it.** The adapters read the measured state before the call but pass its
+   failure to the law (`StateRead` bits), which raises it after the clock, the events, the switch and the sample, as
+   the Python's `_command_at`. Amendment 2 item 5 is withdrawn: the state after such a tick is the Python's.
+3. **Zero joints run**, as on the Python laws (no `kNoJoints` refusal).
+4. **Branching: events are an unbounded queue**, as the Python's list (capacity reserved at every load, splice, arm
+   and drain for every event the held plans can still fire, so a tick still never allocates); `rc_bjtc_backlog`
+   sizes the drain, so no event with many dropped names stalls the queue. A trigger's payload is copied as it fires
+   (a callback), a guard closing over its controller sees the live status, message and trajectory, and a guard may
+   call `load` / `splice` / `arm_branch` / `disarm` on its own controller: the decision goes on with the segment it
+   began on, nothing the tick holds is freed before the tick ends, and a load pauses the tick (`kNeedState`) so the
+   state is read for the joints now loaded. A guard that ticks its own controller is refused with RuntimeError.
+5. **Branching: plan members are read in the Python's order.** The splice and arm checks that need no plan run
+   first (`rc_bjtc_splice_check`, `rc_bjtc_arm_check`); a member whose attribute raises is staged as a deferred error
+   and raised where `_check_branches` or `_Segment` reads it; staging and the law's checks use work lists, not
+   recursion, so plans nested 1000 deep load.
+6. **Attributes written after the build act as on the Python laws:** `config.blend_s` is read at every switch and
+   prediction, `path_tolerance_rad` / `max_effort_nm` are the build-time settings, `continuity_tol_rad(_s)` are read at
+   every check, `time_s` and `active_input` can be written. `submit(measured=...)` broadcasts a short position vector
+   as numpy does (or raises numpy's own ValueError) and never reads past its end.
+7. **The C ABI only grows.** JTC: `rc_jtc_tick4`, `rc_jtc_predict2`, `rc_jtc_submit2`, `rc_jtc_effects_size`;
+   `rc_jtc_features()` is 3, `rc_jtc_abi_version()` stays 1 and every earlier symbol is unchanged. Branching:
+   `rc_bjtc_tick2`, `rc_bjtc_tick_finish`, `rc_bjtc_load2` / `splice2` / `arm2` / `predict2` / `predict_accel2`, the two
+   checks, `rc_bjtc_stage_branch2`, `rc_bjtc_stage_bad_triggers`, the setters, `rc_bjtc_backlog`, `rc_bjtc_raised_ref`;
+   `rc_bjtc_abi_version()` stays 1 (the PlanCheck `branch` field now carries the branch's name reference). The
+   effects record is a `thread_local` in the headers; a C++ caller that never reads it pays a few comparisons a tick.
+
+## Amendment 12 (2026-12-02: the C++ twins after breaker round 2; additive, amends 11 items 1 and 6)
+
+Breaker round 2 (the same two files, extended) found the twins raising, warning and copying differently from the
+Python laws. Each is now the Python's behaviour:
+
+1. **A numpy error stops the law where it stops the Python law** (replaces amendment 11 item 1's record and replay).
+   Every numpy ufunc call that raises a floating-point flag goes, as it happens, to a sink the adapters install once
+   per library (`rc_jtc_set_numpy_sink`, `rc_bjtc_set_numpy_sink`; `robot_controllers::NumpySink`), which does what
+   numpy does under the caller's `numpy.errstate` and warning filters: ignore, warn (a RuntimeWarning from the Python
+   law's own line, so "default" / "module" / "once" filters count as on the Python law), print to the C stderr, call
+   or log the errcall, or raise. When it raises, the law records `Fault::kNumpy` and stops at its next check, which
+   sits right after each numpy call that can be followed by a change of state (the path-tolerance subtraction, the
+   start and continuity checks of `submit`, `load`, `splice` and `arm_branch`): a tick, submit or plan that numpy made
+   raise changes nothing the Python's would not have. There is no record any more (no 512-call cap); `EffectsOut`
+   keeps its layout with `count` 0. Flags are numpy's own: overflow, invalid value (a signaling NaN operand included),
+   divide by zero, and underflow (a tiny product or quotient that was inexact, read from the FPU on that rare path).
+2. **Every public call of a header law starts with no fault** (`begin_law_call`): a prediction at NaN through the
+   header or the earlier C ABI no longer stops every later tick on the thread. A guard's or a trigger's callback runs
+   inside an `EffectsShield`, so what it does to other controllers through the header leaves the tick's fault alone.
+3. **Attributes the Python laws keep as plain attributes and their laws read:** the JTC twin's `status` (written, the
+   law compares it: `Status::kOther` for anything but the three), `active_name` (the done and aborted events carry
+   it) and `active_input` (counted on from what was written, +1 per switch); the branching twin's `status`,
+   `active_input` (a Python number counted on from the law's `starts`, never a C int), `time_s` written as an int (shown
+   and carried by events until a tick adds dt; `BranchingEvent::pad` marks it) and the continuity tolerances as None
+   (that check off), one value, or one per joint (numpy broadcasting; a shape it cannot broadcast raises numpy's own
+   error, `PlanError::kTolerance`).
+4. **Branching: after a load whose plan raised as its segment started**, the segment that runs on keeps its own start
+   time (`Segment::start_time`, read by the tick and `predicted_accel`), and a tick whose switch changes the joints
+   pauses (`kNeedState`) so the state is read for the joints now loaded, as Python's `_command_at` reads it. A trigger
+   is read where the Python reads it: `at_s` when its segment starts, `name` and `payload` as it fires (an int at_s
+   reaches the event as given).
+5. **A measured position that cannot make the hold** (one value for several joints, from a JointState look-alike):
+   off the path both laws mark themselves aborted and raise the hold's own ValueError, with no hold and no event
+   (`kStateHoldRaises`, tick codes -6 / -9).
+6. **More joints than 64** are refused with the JTC twin's ValueError by the branching twin too (`kSettings`).
+7. **Copies.** `copy.deepcopy` and `pickle` work on both twins as on the Python laws: the JTC law is trivially
+   copyable (`rc_jtc_save` / `rc_jtc_restore`, `rc_jtc_state_size`), the branching law serialises its plans by index
+   (`rc_bjtc_save` / `rc_bjtc_restore`), and `rc_jtc_rebind` / `rc_bjtc_rebind` point every sampler of a trajectory tag
+   at the copy's arrays. The bytes are for a library of the same build.
+8. **The C ABI only grows.** JTC: the calls above and `rc_jtc_set_active_name`, `rc_jtc_set_status`;
+   `rc_jtc_features()` is 4, `rc_jtc_abi_version()` stays 1. Branching: the calls above and `rc_bjtc_features()` (2),
+   `rc_bjtc_set_tolerance`, `rc_bjtc_set_time2`, `rc_bjtc_time_mark`, `rc_bjtc_set_status`, `rc_bjtc_starts`;
+   `rc_bjtc_abi_version()` stays 1. Every earlier symbol keeps its signature.
+
+## Amendment 13 (2026-12-02: the language line's rows, `cpp_available`, the call log; additive)
+
+Zach, 2026-11-25: "Switching between python and cpp should be a single line change in your robotics stack"; 2026-12-02:
+"for the same inputs we get the same outputs, and its faster". `robot_msgs.language` (robot_msgs 0.19) is that line; this
+package declares its two switchable parts to it.
+
+1. **Two `[[implementations]]` rows in `robot-sdk.toml`**, one per controller, each with `python` (the reference and the
+   lookup key), `cpp` (the ctypes adapter class), `cpp_available` and `parity = "tests/test_cpp_parity*.py"`:
+   `JointTrajectoryController` -> `JointTrajectoryControllerCpp`, `BranchingJointTrajectoryController` ->
+   `BranchingJointTrajectoryControllerCpp`. The line reads the parity files and never runs them; it stops at the first
+   test file that names both sides, smallest first (today `test_cpp_parity.py` for both).
+2. **`cpp_available(*args, **kwargs)`** in `joint_trajectory_cpp.py` and `branching_jtc_cpp.py`, called with the
+   controller's build arguments or none (`trajectory` may be None for the branching controller). It loads the library
+   (building it into the cache on first use, as the constructor would) and answers `""`, or one sentence with no
+   trailing period (the line wraps it in its own sentence): no C++ compiler found ($CXX, c++, g++, clang++), the C++
+   controller failed to compile: <the compiler's first stderr line>, the library could not be loaded: <first line>, or
+   the trajectory has N joints, more than the 64 the C++ controller holds. The library check comes first, so with no
+   arguments and with build arguments the sentence is the same when C++ cannot run at all. It never raises for these
+   cases; the exceptions `NoCompiler` and `CompileFailed` (both RuntimeError, messages unchanged) let it tell them apart.
+3. **Asked python, nothing of C++ is touched**: no adapter module is imported, no library loaded, nothing compiled (the
+   rows are read from `robot-sdk.toml`, not by importing the twins).
+4. **The call log is the proof across languages** (`controllers/call_log.py`): the same seeded scenario per controller
+   built once through the line asked "python" and once asked "cpp" writes byte-identical logs apart from `#` comment
+   lines, whose first names the implementation that ran; a twin command one ULP off at one tick is reported as "the
+   controller answered differently to identical inputs". Ruler: `tests/test_language_rows.py`.
+
+## Amendment 14 (2026-12-04: the C++ twin catches up with the JTC's windows, dwell exits and `prediction()`; additive)
+
+Main grew the Python `JointTrajectoryController` after amendment 9 (`prediction()`, per-submit `ToleranceWindow` path
+tolerance, per-submit `DwellExit` with `tick(..., signals=)`), so the language line could no longer choose the twin.
+`JointTrajectoryControllerCpp` now has that surface too, bit for bit; everything of amendments 9 to 13 holds.
+
+1. **The ruler.** `tests/test_cpp_parity_windows.py` (committed before the port, `e6d6371`, read-only to it) drives
+   `test_cpp_parity_submit.Walk` with windows (constructor, `submit`, `replace_input`; every malformed kind), dwell exits
+   (jumps, a pending switch capping one, a condition that raises, every malformed kind, the `TypeError` submit raises
+   on `float(None)`) and predictions taken and asked any number of calls later, compared after every call by
+   `parity_kit`; 141 cases, green Python against Python and red on a twin that drops the window from the abort message
+   or answers predictions live. `tests/test_parity_kit.py`'s line coverage of the JTC law counts this ruler too.
+2. **What lives where.** The law owns which window and which dwell holds the clock, the jump, the cap at a pending
+   switch and the `dwell_ended` event; a trajectory's windows and exits are rows of numbers it reads in place
+   (`WindowsView`, `ExitsView`), kept alive by the adapter with the trajectory, by its tag. The adapter resolves them
+   with the Python law's own `_resolve_windows` / `_resolve_exits`; the law applies a refusal (`bad_tolerance`,
+   `bad_dwell_exit`) or a raise in the Python's order, after every other check. A condition is a Python object: the law
+   asks it through `ConditionFn`, exactly when and as often as the Python asks it, and its repr is taken as it holds
+   (the Python's f-string). `prediction()` is the law's `Prediction` struct (what `predicted_state` reads, copied into a
+   buffer of the adapter's, no allocation in C++); `PredictionCpp.predicted_state` runs the very code of
+   `JointTrajectoryController::predicted_state` on it, from any thread.
+3. **The C ABI only grows**: `rc_jtc_features()` is 5 (`rc_jtc_tick5`, `rc_jtc_submit3`, `rc_jtc_set_windows`,
+   `rc_jtc_worst_limit`, `rc_jtc_abort_window`, `rc_jtc_rebind_extras`, `rc_jtc_prediction_*`); `Event` gained the abort's
+   `window` and `SubmitResult` what a deferred raise was (both layouts checked by size). No allocation in a tick.
+4. **Speed unchanged**: six joints, 20,000 ticks, best of five, before and after on the same loaded machine: the law
+   alone 501 ns a plain tick and 521 ns guarded, both times; the adapter's tick 11.1 / 12.1-12.2 us both times.
+5. **A Python-law quirk the twin keeps** (reported, not fixed here): `_resolve_exits` checks a dwell window against the
+   trajectory's times minus `t[0]`, while `_exit_dwell` compares it with the clock, which runs on the trajectory's own
+   `t` axis; for a trajectory whose `t[0]` is not 0 the two disagree. Also, `submit` lets a `TypeError` from
+   `float(DwellExit.start_s)` escape (it catches only `ValueError`), where a malformed `ToleranceWindow` is a refusal.
