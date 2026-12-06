@@ -45,6 +45,7 @@ from robot_controllers.controllers._sampling import (
     per_joint,
 )
 from robot_controllers.controllers._switching import (
+    CROSSING_TOLERANCE_S,
     Fade,
     acceleration_commanded_at,
     commanded_at,
@@ -730,7 +731,12 @@ class JointTrajectoryController(_TrajectoryStreamer):
         # What it commands at its own t = 0, the instant it takes over.
         position, velocity, _ = sample_held(sampler, 0.0)
         if at_s is not None:
-            if not at_s >= clock or at_s == math.inf:
+            # WHY the crossing tolerance (pick_loop_agent's plan-ready leg, 2026-12-06): the switch (`overshoot_s`) counts a time within
+            # CROSSING_TOLERANCE_S of the clock as crossed, so a submit for such a time is due on this tick, not in the past. Without it a
+            # next pick timed for a release's end on the place's clock (0.020000000000000018) and submitted on that tick (clock
+            # 0.020000000000000035 after the switch's overshoot and two summed dts) was refused 484 times in 4 five-bar runs, a tie on
+            # float round-off (tests/test_submit_at_the_clock_tie.py).
+            if not at_s >= clock - CROSSING_TOLERANCE_S or at_s == math.inf:
                 return "in_the_past", (
                     f"{what} is to start at {at_s!r} s, which is not a finite time at or after the active "
                     f"clock ({clock:.4f} s)"

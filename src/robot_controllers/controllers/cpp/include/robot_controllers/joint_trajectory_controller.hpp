@@ -371,7 +371,9 @@ class JointTrajectoryController {
       if (python_effects.fault != 0) return fault(result);  // numpy raised sampling it: nothing changes
       if (request.has_at) {
         const double at_s = request.at_s;
-        if (!(at_s >= clock) || at_s == std::numeric_limits<double>::infinity()) {
+        // WHY the crossing tolerance: the switch counts a time within kCrossingToleranceS of the clock as crossed, so a submit for such a
+        // time is due on this tick, not in the past (joint_trajectory.py's submit, tests/test_submit_at_the_clock_tie.py).
+        if (!(at_s >= clock - kCrossingToleranceS) || at_s == std::numeric_limits<double>::infinity()) {
           reason = Refusal::kInThePast;
         } else {
           // WHY against the active trajectory alone (not the pending one): accepting this drops the pending
