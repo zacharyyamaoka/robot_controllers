@@ -2039,3 +2039,69 @@ existing rung, gate, metric name and ledger.
 **Not measured here** (known gaps): real hardware (the twin only; the hold gains and both controllers have never run on
 CAN 11); a push against the hold (the pendulum plant takes no pushes); the controllers through like_keras's part
 component (Milestone 1's seam, another lane); the box's UR5e cases and its 4.0 N·m hand-effort target (unmet there too).
+
+## Amendment 16 (2026-12-10: point-to-point moves on calibrated vs nominal parameters, `B2.PendulumAToB`; additive; ruler written before the build)
+
+Zach, Milestone 2: *"machines that can just move around smoothly, accurately, fast; not doing any particular task"*.
+Everything of amendments 1 to 15 holds; nothing existing changes. PD + feed-forward only (ki = 0); gates from the
+joint's true angle on the twin; degrees wherever a person reads an angle.
+
+### 16.1 Parameters and the record (`bench/a_to_b.py`, `bench/calibration_record.py`)
+
+- A parameter set is plain `"can11_hinge.<name>" -> SI value` pairs in sim2real's record vocabulary (`gravity_moment`,
+  `armature`, `coulomb_friction`, `viscous_friction`, `kt_scale`) plus `link_inertia` and `gravity_zero_angle`.
+  `nominal_params()` is the parts-derived description (bam_ws 9a1e6694c `PendulumCan11`: the identified link, m·g·r =
+  4.66 N·m; composed armature 4.5e-3 kg·m²; no friction; kt 1). `twin_truth_values()` is `PENDULUM_TRUTH` in that
+  vocabulary.
+- `twin_calibration_record()` builds a sim2real `CalibrationRecord` (schema `sim2real.unit-calibration/1`) of the truth,
+  made against `params_hash(nominal_params())`. `calibrated_params(record)` writes it to a fresh
+  `<hardware folder>/calibration/`, reads it back with `read_state` and returns `UnitState.params(nominal)`; a record
+  the reader refuses raises ValueError. sim2real is test-only: imported from an installed package, else from commit
+  `130af5b` of `$SIM2REAL_REPO` via `git archive`; importing either module never imports it.
+- `ParamsFeedforward.from_params(params)`: board torque = [m·r·g·sin(q − zero) + (link + armature)·q̈ + viscous·q̇ +
+  Coulomb·tanh(q̇ / 0.002)] / kt_scale. WHY the 0.002 rad/s band (not FF_MODEL's 0.05): the term runs on the plan's
+  velocity, and a wide band fades it at the ends of slow moves, so the joint sticks short by friction / stiffness.
+
+### 16.2 The cap, the limits and the moves
+
+- The cap is CAN 11's configured **4.0 N·m** (`BOARD_CONFIGURED_TORQUE_CAP_NM`, Milestone 1), not the datasheet's
+  12.61: that is what the real joint does today. Holding horizontal needs 4.25 N·m on the twin (4.66 on the rig), so
+  the tour stays within ±20° of the bottom: `(0, 20, −20, 10, −10, 0)`°, moves of 20, 40, 30, 20 and 10°.
+- `move_limits(params)` (robot_joint_limits' rules): velocity = 3200 r/min / 10 = 33.5 rad/s (`motor_speed`);
+  acceleration = (cap × 0.75 − Coulomb − worst gravity on the tour) / inertia, board torque
+  (`acceleration_from_torque`; a quarter of the cap kept for the PD); jerk = acceleration × 10 Hz (`jerk_from_mode`,
+  f1 unmeasured). The moves are planned on the CALIBRATED limits for every variant: planned on the nominal description
+  they would ask the true joint for 5.0 N·m (recorded as `nominal_plan`), so nominal runs the calibrated plan, which is
+  generous to it.
+- A move is the shortest minimum-jerk `JointTrajectory` inside those limits (exact velocities and accelerations, 5 ms
+  samples); a speed fraction f plays it 1/f as slow (velocity × f, acceleration × f², jerk × f³).
+
+### 16.3 The rung `B2.PendulumAToB`, frozen before it runs
+
+The `pendulum` plant with the 4.0 N·m board, host 100 Hz with 0.3 ms jitter, seed 0: a 0.3 s hold, then each move by
+`LayoutController` (`Layout("plan", "board", lookahead_s=0.0055)`, feedback `pendulum_hold_feedback()` = PD(700,
+17.2)), each followed by a 1 s `JointHoldController` dwell at B with the same model's static part. Variants:
+`calibrated`, `nominal`, `ff_zeroed` (no feed-forward anywhere, the mutant), at 25 / 50 / 100 %.
+
+| Gate | Pass when |
+|---|---|
+| `tracking_p95_deg` ≤ **0.075** | p95 over every move of \|q − reference\|, reference = the move played from its first tick |
+| `settle_error_deg` ≤ **0.03** | max over moves of \|q − B\| over the last 0.25 s of the dwell |
+| `saturation_share` == 0, `feedforward_over_cap` ≤ 1 | the board never clips; no feed-forward over the cap |
+| `acceleration_over_limit`, `jerk_over_limit`, `velocity_over_limit` ≤ 1 | the commanded move inside the f-scaled limits |
+
+WHY the bounds (measured 2026-12-10): calibrated tracked 0.010 / 0.021 / 0.048° and settled ≤ 0.008°; 0.075 keeps
+1.5× at the top speed, 0.03 keeps ~4× and beats the real board's 0.33° (nominal PD, Milestone 1) tenfold. Nominal
+measured 0.097 / 0.101 / 0.121° and 0.088°: it fails at every speed. Required: calibrated passes at every speed,
+nominal fails at least at 100 %, every `ff_zeroed` row fails. Ruler: `tests/test_a_to_b_pendulum.py`.
+
+### 16.4 The ledger (`results/a_to_b_pendulum/results.json`, schema `robot-controllers/a-to-b-1`)
+
+`generated` as §15.5; `plant` (cap, feedback, host, lookahead); `a_to_b` (tour, speeds, limits, bounds, both parameter
+sets, the record's `to_dict()`, `nominal_plan`, the nine judged rows, each with `moves`, `metrics`, `gates`, `passed`);
+`summary` (`calibrated_passed`, `nominal_failed_at_top_speed`, `mutant_caught`, and the worst numbers).
+`robot-controllers a-to-b [--out PATH]` rewrites it; `docs/plot_a_to_b_pendulum.py --out DIR` writes a PNG per speed.
+
+**Not measured here:** real hardware (twin only; PD(700, 17.2) and the 0.002 rad/s friction band have never run on
+CAN 11); Stribeck and pre-sliding friction (the twin has neither); moves through horizontal (the 4.0 N·m cap forbids
+them; raising the cap toward the datasheet's 12.61 is a board setting for the rig's owner).

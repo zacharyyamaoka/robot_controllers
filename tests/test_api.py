@@ -338,6 +338,123 @@ def test_run_pendulum_guide_replays_the_source_boxs_cases_and_the_joint_stays_wh
         assert row["metrics"]["hand_effort_nm"] == pytest.approx(BOX_RECORD[case.id]["hand_effort_nm"], rel=0.02)
 
 
+# ── point-to-point on calibrated vs nominal parameters (v0.2, bench.a_to_b, bench.calibration_record) ──────────
+
+
+def _a_to_b_calibrated():
+    from robot_controllers.bench.calibration_record import calibrated_params, twin_calibration_record
+
+    return calibrated_params(twin_calibration_record())
+
+
+def test_nominal_params_are_the_parts_derived_description_and_twin_truth_values_the_hidden_plant():
+    from robot_controllers.bench.a_to_b import nominal_params, twin_truth_values
+
+    nominal, truth = nominal_params(), twin_truth_values()
+    assert nominal["can11_hinge.gravity_moment"] * 9.81 == pytest.approx(4.66, rel=0.005)
+    assert nominal["can11_hinge.coulomb_friction"] == 0.0 and nominal["can11_hinge.kt_scale"] == 1.0
+    assert set(truth) < set(nominal)  # a calibration only overlays names the nominal has
+    assert truth["can11_hinge.coulomb_friction"] == 1.12 and truth["can11_hinge.kt_scale"] == 1.04
+    assert nominal_params() == nominal  # a new dict every call, never shared
+
+
+def test_params_feedforward_is_the_board_torque_of_one_parameter_set():
+    from robot_controllers.bench.a_to_b import ParamsFeedforward, nominal_params
+
+    ff = ParamsFeedforward.from_params(nominal_params())
+    q = np.array([nominal_params()["can11_hinge.gravity_zero_angle"] + math.pi / 2])
+    assert ff(q, np.zeros(1), np.zeros(1)) == pytest.approx([ff.gravity_nm])  # the weight at horizontal
+    assert ff(np.zeros((3, 1)), np.zeros((3, 1)), np.zeros((3, 1))).shape == (3, 1)
+    double = ParamsFeedforward.from_params({**nominal_params(), "can11_hinge.kt_scale": 2.0})
+    assert double(q, np.zeros(1), np.zeros(1)) == pytest.approx(ff(q, np.zeros(1), np.zeros(1)) / 2.0)
+
+
+def test_move_limits_and_the_planned_moves_stay_inside_the_joints_limits_at_every_speed():
+    from robot_controllers.bench.a_to_b import SPEED_FRACTIONS, a_to_b_move, move_jerk, move_limits, plan_tour
+    from robot_controllers.bench.pendulum import BOTTOM_RAD, pendulum_max_speed_rad_s
+
+    limits = move_limits(_a_to_b_calibrated())
+    assert limits.velocity_rad_s == pytest.approx(pendulum_max_speed_rad_s()) == pytest.approx(3200 * 2 * math.pi / 600)
+    assert limits.jerk_rad_s3 == pytest.approx(10.0 * limits.acceleration_rad_s2)
+    for fraction in SPEED_FRACTIONS:
+        scaled = limits.at(fraction)
+        for move in plan_tour(limits, fraction):
+            trajectory = a_to_b_move(BOTTOM_RAD + math.radians(move.start_deg), BOTTOM_RAD + math.radians(move.end_deg),
+                                     move.duration_s)
+            assert isinstance(trajectory, JointTrajectory)
+            assert np.max(np.abs(trajectory.velocities)) <= scaled.velocity_rad_s * (1 + 1e-9)
+            assert np.max(np.abs(trajectory.accelerations)) <= scaled.acceleration_rad_s2 * (1 + 1e-9)
+            assert np.max(move_jerk(trajectory)) <= scaled.jerk_rad_s3 * (1 + 1e-9)
+
+
+def test_calibrated_params_read_a_real_sim2real_record_back_and_refuse_a_stale_one():
+    from robot_controllers.bench.a_to_b import nominal_params
+    from robot_controllers.bench.calibration_record import calibrated_params, load_unit_record, twin_calibration_record
+
+    unit_record = load_unit_record()
+    record = twin_calibration_record()
+    assert isinstance(record, unit_record.CalibrationRecord)
+    calibrated = calibrated_params(record)
+    assert calibrated == unit_record.apply(nominal_params(), record)
+    stale = unit_record.CalibrationRecord(unit=record.unit, description_hash="sha256:" + "f" * 64,
+                                          created_utc=record.created_utc, values=dict(record.values))
+    with pytest.raises(ValueError):
+        calibrated_params(stale)
+
+
+def test_run_a_to_b_calibrated_is_accurate_at_every_speed_and_nominal_fails_at_the_top_speed():
+    from robot_controllers.bench.a_to_b import (
+        SETTLE_LIMIT_DEG,
+        SPEED_FRACTIONS,
+        TRACKING_P95_LIMIT_DEG,
+        judge_row,
+        move_limits,
+        nominal_params,
+        run_a_to_b,
+    )
+
+    calibrated = _a_to_b_calibrated()
+    limits = move_limits(calibrated)
+    assert (TRACKING_P95_LIMIT_DEG, SETTLE_LIMIT_DEG) == (0.075, 0.03)
+    for fraction in SPEED_FRACTIONS:
+        row = judge_row(run_a_to_b(fraction, feedforward_params=calibrated, limits=limits, variant="calibrated"))
+        assert row["passed"] is True, (fraction, row["metrics"])
+        assert row["metrics"]["settle_error_deg"] < 0.33  # the real board parked 0.33 deg short with nominal PD
+        assert row["metrics"]["saturation_share"] == 0.0 and row["metrics"]["peak_torque_nm"] < 4.0
+    top = judge_row(run_a_to_b(1.0, feedforward_params=nominal_params(), limits=limits, variant="nominal"))
+    assert top["passed"] is False
+    assert top["metrics"]["tracking_p95_deg"] > TRACKING_P95_LIMIT_DEG
+
+
+def test_run_a_to_b_goes_red_with_the_feed_forward_zeroed():
+    from robot_controllers.bench.a_to_b import judge_row, move_limits, run_a_to_b
+
+    row = judge_row(run_a_to_b(1.0, feedforward_params=None, limits=move_limits(_a_to_b_calibrated()), variant="ff_zeroed"))
+    assert row["mutant"] is True and row["passed"] is False
+
+
+def test_write_a_to_b_ledger_writes_an_a_to_b_1_document_with_every_check_green(tmp_path):
+    from robot_controllers.bench.a_to_b import SCHEMA, write_a_to_b_ledger
+    from robot_controllers.bench.calibration_record import calibrated_params, twin_calibration_record
+
+    record = twin_calibration_record()
+    path = write_a_to_b_ledger(calibrated_params(record), record.to_dict(), tmp_path / "a_to_b" / "results.json")
+    document = json.loads(path.read_text())
+    assert document["schema"] == SCHEMA == "robot-controllers/a-to-b-1"
+    assert len(document["a_to_b"]["rows"]) == 9  # calibrated, nominal, ff_zeroed x 25 / 50 / 100 %
+    flags = {key: value for key, value in document["summary"].items() if isinstance(value, bool)}
+    assert flags == {"calibrated_passed": True, "nominal_failed_at_top_speed": True, "mutant_caught": True}
+
+
+def test_robot_controllers_a_to_b_command_rewrites_the_ledger_and_exits_zero(tmp_path):
+    out = tmp_path / "results.json"
+    command = [str(Path(sys.executable).parent / "robot-controllers"), "a-to-b", "--out", str(out)]
+    done = subprocess.run(command, capture_output=True, text=True, timeout=300, check=False)
+    assert done.returncode == 0, done.stderr
+    assert "calibrated" in done.stdout and "caught" in done.stdout and f"wrote {out}" in done.stdout
+    assert json.loads(out.read_text())["summary"]["calibrated_passed"] is True
+
+
 # ── the ledger and the command ──────────────────────────────────────────────────────────────────────────────
 
 
@@ -382,6 +499,11 @@ def test_the_committed_ledgers_carry_their_schema_and_their_provenance():
         assert {"commit", "robot_msgs", "date"} <= set(ladder["generated"])
         for result in ladder["results"][:50]:
             assert {"controller", "rung", "seed", "metrics", "gates", "passed"} <= set(result)
+    a_to_b = json.loads((REPO / "results" / "a_to_b_pendulum" / "results.json").read_text())
+    assert a_to_b["schema"] == "robot-controllers/a-to-b-1"
+    assert a_to_b["generated"]["dirty"] is False  # written from committed code
+    assert all(value for value in a_to_b["summary"].values() if isinstance(value, bool))
+    assert a_to_b["a_to_b"]["calibration_record"]["schema"] == "sim2real.unit-calibration/1"
 
 
 # ── the package ─────────────────────────────────────────────────────────────────────────────────────────────
@@ -389,7 +511,7 @@ def test_the_committed_ledgers_carry_their_schema_and_their_provenance():
 
 def test_the_version_is_the_pyprojects():
     project = tomllib.loads((REPO / "pyproject.toml").read_text())["project"]
-    assert robot_controllers.__version__ == project["version"] == "0.1.0"
+    assert robot_controllers.__version__ == project["version"] == "0.2.0"
 
 
 def test_the_core_imports_numpy_and_robot_msgs_only():
@@ -400,6 +522,17 @@ def test_the_core_imports_numpy_and_robot_msgs_only():
         "import robot_controllers.controllers.layout\n"
         "heavy = sorted(m for m in ('mujoco', 'wandb', 'matplotlib', 'PIL', 'weave') if m in sys.modules)\n"
         "print(heavy)\n"
+    )
+    done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=120, check=False)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "[]"
+
+
+def test_sim2real_is_test_only_the_a_to_b_modules_import_without_it():
+    # sim2real is loaded only when a record is built or read (calibration_record.load_unit_record), never on import
+    script = (
+        "import sys, robot_controllers.bench.a_to_b, robot_controllers.bench.calibration_record\n"
+        "print(sorted(m for m in ('sim2real', 'mujoco', 'matplotlib') if m in sys.modules))\n"
     )
     done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=120, check=False)
     assert done.returncode == 0, done.stderr

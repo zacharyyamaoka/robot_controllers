@@ -113,9 +113,31 @@ stays within 0.05° at 45° and 90° (0.08° with the gravity term 10 % wrong, 0
 zeroed); gravity compensation drifts 0.003° after a hand lets go, the result of the black box it was promoted from.
 Twin results: neither has run on hardware. Details: `docs/CONTRACT.md`, amendment 15.
 
+### Move from A to B: calibrated vs nominal
+
+The same A-to-B tour (moves of 10 to 40° within ±20° of the bottom, each followed by a 1 s hold) at 25, 50 and 100 %
+of the joint's limits, PD + feed-forward, no integrator, under CAN 11's configured 4.0 N·m board cap. Only the
+feed-forward model differs: the nominal parts-derived description, or the calibrated one, a real sim2real
+`CalibrationRecord` of the twin's truth written to and read back from a `calibration/` folder.
+
+```python
+from robot_controllers.bench.a_to_b import move_limits, nominal_params, run_a_to_b
+from robot_controllers.bench.calibration_record import calibrated_params, twin_calibration_record
+
+calibrated = calibrated_params(twin_calibration_record())     # sim2real read_state(...).params(nominal)
+row = run_a_to_b(1.0, feedforward_params=calibrated, limits=move_limits(calibrated), variant="calibrated")
+```
+
+On the twin (`robot-controllers a-to-b`, ledger `results/a_to_b_pendulum/results.json`): calibrated tracks within
+0.010 / 0.021 / 0.048° (p95) and lands within 0.008° at 25 / 50 / 100 %; nominal tracks 0.097 / 0.101 / 0.121° and
+parks 0.088° short, failing the 0.075° / 0.03° bounds at every speed; zeroed feed-forward is red. Planned on the
+nominal description alone, the moves would ask the true joint for 5.0 N·m, over the cap. Holding horizontal needs
+4.25 N·m on the twin (4.66 on the rig), so no move goes through horizontal under the 4.0 N·m cap. Twin results only.
+Plots: `docs/plot_a_to_b_pendulum.py --out DIR`. Details: `docs/CONTRACT.md`, amendment 16.
+
 ## API
 
-What v0.1 promises: the names below, with the behaviour on each line. Proved by [the release gate](#release-gate).
+What v0.2 promises: the names below, with the behaviour on each line. Proved by [the release gate](#release-gate).
 Everything in **Core** needs numpy and robot_msgs only; **Bench** needs the `bench` extra (MuJoCo).
 
 **Core: feed-forward and feedback as pure functions (`robot_controllers.models`)**
@@ -157,15 +179,30 @@ Everything in **Core** needs numpy and robot_msgs only; **Bench** needs the `ben
 - `run_pendulum_guide(case)` over `GUIDE_CASES` (`bench.bringup`): gravity compensation under a scripted hand; drift
   under 0.5° and equal to `BOX_RECORD`, the source box's recorded result.
 
+**Bench: point-to-point on calibrated vs nominal parameters (v0.2; `bench.a_to_b`, `bench.calibration_record`)**
+- `nominal_params()`, `twin_truth_values()` (`bench.a_to_b`): the parts-derived description and the twin's hidden
+  truth, as `"can11_hinge.<name>" -> SI value` in sim2real's record vocabulary.
+- `ParamsFeedforward.from_params(params)`: the board-torque feed-forward of one parameter set (gravity, inertia,
+  friction, kt scale), a pure function.
+- `move_limits(params)` and `MoveLimits.at(fraction)`; `plan_tour(limits, fraction)`, `a_to_b_move(q0, q1, duration)`,
+  `move_jerk(trajectory)`: minimum-jerk moves inside the joint's velocity / acceleration / jerk limits at every speed.
+- `twin_calibration_record()`, `calibrated_params(record)` (`bench.calibration_record`): a real sim2real
+  `CalibrationRecord`, written and read back by sim2real's reader; a record for another description is refused.
+  sim2real is test-only: importing these modules never imports it.
+- `run_a_to_b(fraction, feedforward_params, limits, variant)` + `judge_row(row)`: calibrated within 0.075° (p95) and
+  0.03° settle at 25 / 50 / 100 %; nominal fails at 100 %; `feedforward_params=None` is the mutant, red; never at the cap.
+- `write_a_to_b_ledger(calibrated_params, record, path)`: a `robot-controllers/a-to-b-1` document;
+  `robot-controllers a-to-b [--out PATH]` from the shell, exit 0 when every check is green.
+
 **The ledger and the command**
 - `write_bringup_ledger(path)` (`bench.bringup`): runs every bring-up check and writes a
   `robot-controllers/bringup-1` document.
 - `robot-controllers bringup [--out PATH]`: the same from the shell; exit 0 when every check is green.
 - The committed ledgers: `results/bringup_pendulum/results.json` (`bringup-1`, written from committed code, every check
-  green) and `results/<box-slug>/results.json` (`robot-controllers/results-1`: `generated`, `rungs`, `controllers`,
+  green), `results/a_to_b_pendulum/results.json` (`a-to-b-1`, the same) and `results/<box-slug>/results.json` (`robot-controllers/results-1`: `generated`, `rungs`, `controllers`,
   `results`, `summary`).
 
-**Not promised in v0.1** (they work and are tested, but are still moving): `JointTrajectoryController` and its
+**Not promised in v0.2** (they work and are tested, but are still moving): `JointTrajectoryController` and its
 `submit` / tolerance-window / dwell-exit surface, the branching JTC, the C++ twins and the language line, the
 compliant trajectory and Cartesian admittance controllers, joint impedance, the rung ladder and the touch / study /
 grade / layouts benches and their ledgers' inner fields, `recommend()`, the call log, W&B logging and the website.
@@ -197,12 +234,23 @@ grade / layouts benches and their ledgers' inner fields, `recommend()`, the call
 | the guided cases reproduce the source box | `test_run_pendulum_guide_replays_the_source_boxs_cases_and_the_joint_stays_where_it_is_left` |
 | `write_bringup_ledger` writes a green `bringup-1` | `test_write_bringup_ledger_writes_a_bringup_1_document_with_every_check_green` |
 | `robot-controllers bringup` exits 0 | `test_robot_controllers_bringup_command_rewrites_the_ledger_and_exits_zero` |
+| nominal and truth parameter sets | `test_nominal_params_are_the_parts_derived_description_and_twin_truth_values_the_hidden_plant` |
+| `ParamsFeedforward` is board torque | `test_params_feedforward_is_the_board_torque_of_one_parameter_set` |
+| moves inside the joint's limits at every speed | `test_move_limits_and_the_planned_moves_stay_inside_the_joints_limits_at_every_speed` |
+| a real sim2real record, read back; stale refused | `test_calibrated_params_read_a_real_sim2real_record_back_and_refuse_a_stale_one` |
+| calibrated accurate at every speed, nominal fails at 100 % | `test_run_a_to_b_calibrated_is_accurate_at_every_speed_and_nominal_fails_at_the_top_speed` |
+| a-to-b with feed-forward zeroed: red | `test_run_a_to_b_goes_red_with_the_feed_forward_zeroed` |
+| `write_a_to_b_ledger` writes a green `a-to-b-1` | `test_write_a_to_b_ledger_writes_an_a_to_b_1_document_with_every_check_green` |
+| `robot-controllers a-to-b` exits 0 | `test_robot_controllers_a_to_b_command_rewrites_the_ledger_and_exits_zero` |
+| sim2real is test-only | `test_sim2real_is_test_only_the_a_to_b_modules_import_without_it` |
 | the committed ledgers carry schema and provenance | `test_the_committed_ledgers_carry_their_schema_and_their_provenance` |
 | `__version__` is the pyproject's | `test_the_version_is_the_pyprojects` |
 | the core imports numpy and robot_msgs only | `test_the_core_imports_numpy_and_robot_msgs_only` |
 
-Gate: 23 tests (about 80 s). The two rulers written before the build stay beside it: `tests/test_bringup_pendulum_hold.py`
-(18) and `tests/test_gravity_compensation.py` (19). Full suite: 1885 passed, 17 skipped (about 10 min; the C++ parity tests need a
+Gate: 32 tests. The rulers written before each build stay beside it: `tests/test_bringup_pendulum_hold.py`
+(18), `tests/test_gravity_compensation.py` (19) and `tests/test_a_to_b_pendulum.py` (31). The a-to-b tests read sim2real's
+record contract from an installed `sim2real`, else from commit 130af5b of the clone at `$SIM2REAL_REPO` (default
+`/home/bam/sim2real`). Full suite: 1885 passed, 17 skipped (about 10 min; the C++ parity tests need a
 C++17 compiler, and on a machine whose `/archive` is read-only set `CALL_LOG_TEST_SCRATCH` to a writable folder). Rerun:
 
 ```bash
