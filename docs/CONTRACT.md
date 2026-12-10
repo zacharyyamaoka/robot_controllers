@@ -1918,3 +1918,124 @@ tolerance, per-submit `DwellExit` with `tick(..., signals=)`), so the language l
    trajectory's times minus `t[0]`, while `_exit_dwell` compares it with the clock, which runs on the trajectory's own
    `t` axis; for a trajectory whose `t[0]` is not 0 the two disagree. Also, `submit` lets a `TypeError` from
    `float(DwellExit.start_s)` escape (it catches only `ValueError`), where a malformed `ToleranceWindow` is a refusal.
+
+## Amendment 15 (2026-12-10: bring-up controllers for a homed, calibrated joint: a pose hold and gravity compensation; additive; ruler written before the build)
+
+Zach, 2026-12-10 (Milestone 2): a *"calibrated, homed robot"* that is ready to go needs *"controllers and the behaviour
+tree"* and no task software, and every package is ratcheted and released: *"define good, then achieve good then
+release"*. Standing rules this amendment builds on: the real arm runs PD + feed-forward only, never an integrator
+(2026-11-13: fix a steady error *"with homing, FF or stiffness"*); torque caps come from the datasheet (2026-11-13);
+the boards never limit performance (2026-11-30). Everything of amendments 1 to 14 holds; nothing existing changes.
+
+### 15.1 The box `JointState → ServoCommand` (`registry.JOINT_STATE`)
+
+"Stay at this pose" is one input, a robot_msgs `JointState` (the joints by name and their pose), so the two
+controllers below are one black box. Both are built as `Class(joint_state, config)`, tick as every controller does,
+never finish (`status` stays `running`) and send PD + feed-forward only: a `ServoCommand` has no integral field, and
+neither controller accumulates an error.
+
+| name | class | config | runs_on | law |
+|---|---|---|---|---|
+| `joint_hold_controller` | `controllers.joint_hold:JointHoldController` | `JointHoldConfig` | board | position = the pose, velocity = 0, feedforward = `feedforward(pose, 0, 0)` (0 without a model), stiffness / damping / max_effort = the config's (None = the board's own). It keeps no state: every tick sends the same command whatever it is shown. |
+| `gravity_compensation_controller` | `controllers.gravity_compensation:GravityCompensationController` | `GravityCompensationConfig` | board | feedforward = `feedforward(q, 0, 0)` at the measured pose, plus a weak board spring (`stiffness_nm_rad`, `damping_nm_s_rad`) to a setpoint the joint drags along: the setpoint latches the first measured pose (never the message's, so a stale message cannot pull the arm), and while a joint is being moved it is pulled to within `band_rad` of the measured pose. A joint starts being moved above `moving_rad_s` and stops after `still_for_s` below `still_rad_s`. |
+
+- **`JointHoldConfig`**: `feedforward` (a `models.FeedforwardModel`, evaluated at zero velocity and acceleration: its
+  static part), `stiffness_nm_rad`, `damping_nm_s_rad`, `max_effort_nm` (each per joint or one value; None = the board's).
+  The pure function is `hold_command(joint_names, pose_rad, config) -> ServoCommand`. It is a hold, not a move: build it
+  at the pose the joint is at (the end of the trajectory that brought it there).
+- **`GravityCompensationConfig`**: `feedforward`, `stiffness_nm_rad` (200), `damping_nm_s_rad` (0.3) (the pendulum's
+  values from the source below), `band_rad` (0.3°), `moving_rad_s` (0.05), `still_rad_s` (0.01), `still_for_s` (0.1),
+  `max_effort_nm`. The pure function is `gravity_compensation_tick(memory, q, qd, dt, joint_names, config) -> (memory,
+  ServoCommand)` over a frozen `GravityCompensationMemory` (setpoint, which joints are being moved, how long each has
+  been still); the class only carries that memory between ticks. `diagnostics()` reports
+  `gravity_residual_nm.<joint>` = stiffness × (setpoint − measured): the spring torque, which while the joint is still
+  is what the model is missing (less whatever dry friction carries). Reported, never fed back.
+- **Source.** The law is `/home/bam/gravity_compensation_controller_agent` `solutions/S007-report-residual` (the command
+  of `S006-drag-hysteresis`, plus the residual report), the best admissible solution on that box's ruler v2 (dev 5.74
+  N·m of hand effort, holdout 4.47; pendulum hold drift 0.002 to 0.003°). The box's per-joint gains become the config.
+- `torque_feedback_controller` (zero stiffness, the whole law as a host torque) stays planned in the JointTrajectory box.
+
+### 15.2 The pendulum's torque cap and hold gains (`bench/pendulum.py`, additions only)
+
+- **`pendulum_torque_cap_nm()`** derives the cap from the three parts' datasheets (robotparts ids in the WHY comment):
+  motor peak torque 1.3 N·m (JMC 60ASM200 selection list) × 10 (AD60-G10 ratio) × 0.97 (its efficiency) = 12.61 N·m,
+  below the gearbox's 18 N·m peak rating and the board's 100 A × 0.09 N·m/A × 10 = 90 N·m, so the motor binds; the
+  twin's 12.6 N·m is that number. **`pendulum_rated_torque_nm()`** = 0.64 × 10 × 0.97 = 6.21 N·m: a continuous hold
+  stays under it.
+- **`pendulum_hold_feedback()`** = `PD(700, 17.2)` (N·m/rad, N·m·s/rad), sent with every command (moteus kp / kd per
+  command), not flashed. WHY 700: with dry friction and no integrator a joint stops wherever the spring torque falls
+  inside the friction band, so the steady error is about friction / stiffness; 2 × the identified Coulomb torque
+  (0.612 N·m) over the 0.1° gate is 701 N·m/rad. The flashed 63.7 N·m/rad (400 N·m/rev) leaves about 0.5°. Damping is
+  critical on the identified axis inertia: 2·√(700 × 0.1057). Never run on hardware: 11 × the flashed stiffness is a
+  twin result until the rig's owner tries it.
+
+### 15.3 The hold rung `B1.PendulumHold` (`bench/bringup.py`, CLI `robot-controllers bringup`), frozen before it runs
+
+The `pendulum` plant from its home (the gravity bottom, board +0.263 rad), host 100 Hz, the bench's rack timing with
+0.3 ms of wake jitter, seed 0. One 8 s run: **hold 2 s at 0°, move 1 s, hold 2 s at 45°, move 1 s, hold 2 s at 90°**
+(degrees up from the bottom). A move is a minimum-jerk `JointTrajectory` (10 ms samples) run by `LayoutController`
+with `pendulum_feedforward("rigid_body_coulomb", model_error)` on the plan and `pendulum_hold_feedback()` on the board;
+a hold is `JointHoldController` at the move's end pose with `pendulum_feedforward("gravity", model_error)` and the same
+PD. WHY arrive by a move: a joint placed at rest on its setpoint is held there by dry friction alone (1.12 N·m on the
+twin, more than a 10 % gravity error), so that test cannot fail.
+
+Per hold, over its last 0.5 s, on the true joint: `hold_error_deg` = max |q − pose|, `hold_speed_deg_s` = max |q̇|,
+`hold_torque_nm` = max |board torque|. Over the run: `peak_torque_nm`, `saturation_share` (% of samples at the cap).
+
+| Gate | Pass when | Variant |
+|---|---|---|
+| `hold_error_deg` ≤ **0.1** | at 0°, 45° and 90° | `nominal`: the identified model as it is (3 % under the twin's truth) |
+| `hold_error_deg` ≤ **0.5** | at 0°, 45° and 90° | `gravity+10%` and `gravity-10%`: `ModelError(0.10)` with the seed that gives each sign, on every model the run uses |
+| `hold_torque_nm` ≤ `pendulum_rated_torque_nm()` and `saturation_share` == 0 | every variant | a hold inside the motor's continuous rating, a run that never clips |
+| **mutant** `ff_zeroed` fails `hold_error_deg` ≤ 0.1 at 45° and at 90° | the holds send no feed-forward (the moves keep theirs) | the gate can fail: without the gravity term the PD alone sags |
+
+`run_pendulum_hold(*, model_error=None, hold_feedforward="gravity", seed=0) -> dict` runs one variant
+(`hold_feedforward=None` is the mutant) and returns its ledger row; the ruler is `tests/test_bringup_pendulum_hold.py`,
+committed before `bench/bringup.py` and `controllers/joint_hold.py` and read-only to them.
+
+### 15.4 Gravity compensation on the pendulum: the source box's result, reproduced
+
+`run_pendulum_guide(case, ...)` replays the source box's six **dev** pendulum cases (`GUIDE_CASES`: start pose, guide
+targets, model, seed, copied from its `ruler/cases.py` at `b6bfb3d`): 1.0 s untouched, a scripted hand guiding the
+joint 10 to 40° over 2.5 s (`Kh` 60 N·m/rad, `Dh` 3 N·m·s/rad, at most 6 N·m), release, a 3.0 s hold; `two` repeats the
+guide and hold. Models: `exact`, `link_error` (`ModelError(0.10)`), `payload` (the truth carries an unknown 0.5 kg at
+the 0.339 m tip). The hand and the payload are that box's `ruler/plant.py`, ported onto `PendulumPlant` in
+`bench/bringup.py` (`GuidedPendulumPlant`); the metrics are its `ruler/score.py`'s: `hold_drift_deg` = max over the
+hold windows of max |q(t) − q(window start + 0.3 s)| (true q), `hand_effort_nm` = RMS hand torque over the guide
+windows, `peak_speed_rad_s` = max |q̇| outside them.
+
+Gates (the box's, unchanged): `hold_drift_deg` ≤ **0.5**, `peak_speed_rad_s` ≤ **0.5**, |feedforward| ≤ the torque
+cap on every tick. And the reproduction: each case's `hold_drift_deg` within **0.002°** and `hand_effort_nm` within
+**2 %** of the box's recorded S007 dev scorecard (`BOX_RECORD`). Mutant: a setpoint that follows the measured pose on
+every tick (no spring) fails `hold_drift_deg` on a model-error case. Ruler: `tests/test_gravity_compensation.py`,
+committed before `controllers/gravity_compensation.py`.
+
+### 15.5 The ledger (`results/bringup_pendulum/results.json`, schema `robot-controllers/bringup-1`)
+
+```json
+{"schema": "robot-controllers/bringup-1",
+ "generated": {"commit": "...", "dirty": false, "robot_msgs": "0.31.0 @ sha", "host": "...", "python": "...",
+               "mujoco": "3.11.0", "date": "2026-12-10"},
+ "plant": {"name": "pendulum", "torque_cap_nm": 12.6, "rated_torque_nm": 6.21, "hold_feedback": {"kp_nm_rad": 700.0, "kd_nm_s_rad": 17.2}},
+ "hold": {"rung": "B1.PendulumHold", "angles_deg": [0, 45, 90],
+          "rows": [{"variant": "nominal", "mutant": false, "holds": [{"angle_deg": 0, "hold_error_deg": 0.0, ...}],
+                    "metrics": {...}, "gates": [...], "passed": true}]},
+ "gravity_compensation": {"source": "gravity_compensation_controller_agent S007-report-residual @ b6bfb3d",
+          "rows": [{"case": "P01.exact.one", "metrics": {...}, "box_record": {...}, "gates": [...], "passed": true}]},
+ "summary": {"hold_passed": true, "hold_mutant_caught": true, "gravity_compensation_passed": true,
+             "hold_error_deg_max": 0.05, "hold_drift_deg_max": 0.003}}
+```
+
+Every row's `passed` is "every gate passed". A mutant row is in the ledger with `"mutant": true` and must read
+`"passed": false`: `summary.hold_mutant_caught` says the gate caught it. Gate rows are `bench.types.gate_rows`' shape. `robot-controllers bringup` rewrites the file.
+
+### 15.6 Write set
+
+New: `controllers/joint_hold.py`, `controllers/gravity_compensation.py`, `bench/bringup.py`, the two rulers,
+`results/bringup_pendulum/`. Additions only: `bench/pendulum.py` (§15.2), `bench/cli.py` (the `bringup` command),
+`registry.py` (the box and its two specs, with this amendment). Untouched: `controllers/joint_trajectory.py`, every
+existing rung, gate, metric name and ledger.
+
+**Not measured here** (known gaps): real hardware (the twin only; the hold gains and both controllers have never run on
+CAN 11); a push against the hold (the pendulum plant takes no pushes); the controllers through like_keras's part
+component (Milestone 1's seam, another lane); the box's UR5e cases and its 4.0 N·m hand-effort target (unmet there too).

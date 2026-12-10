@@ -7,6 +7,7 @@ Built controllers have a `target`; planned ones are the standard set from the co
 from __future__ import annotations
 
 from robot_msgs.control import JointCommandSequence, ServoCommand
+from robot_msgs.sensor import JointState
 from robot_msgs.trajectory import JointTrajectory, PoseTrajectory
 
 from robot_controllers.core import Box, ControllerSpec
@@ -15,8 +16,12 @@ JOINT_TRAJECTORY = Box(JointTrajectory)
 JOINT_COMMAND_SEQUENCE = Box(JointCommandSequence)
 POSE_TRAJECTORY = Box(PoseTrajectory)
 SERVO_COMMAND = Box(ServoCommand)
+# WHY a box of its own (amendment 15; Zach, 2026-11-12: same input and output types = the same black box): "stay
+# at this pose" is one input, a JointState, and the two bring-up controllers answer it two ways: stiffly, or so
+# lightly that a hand can move the pose.
+JOINT_STATE = Box(JointState)
 
-BOXES: tuple[Box, ...] = (JOINT_TRAJECTORY, JOINT_COMMAND_SEQUENCE, POSE_TRAJECTORY, SERVO_COMMAND)
+BOXES: tuple[Box, ...] = (JOINT_TRAJECTORY, JOINT_COMMAND_SEQUENCE, POSE_TRAJECTORY, SERVO_COMMAND, JOINT_STATE)
 
 _JT = "robot_controllers.controllers.joint_trajectory"
 _JI = "robot_controllers.controllers.joint_impedance"
@@ -265,6 +270,34 @@ CONTROLLERS: tuple[ControllerSpec, ...] = (
         maturity="planned",
         summary="Passes the latest servo command through, with limits; the baseline for teleop and tests.",
         prior_art=("ros2_controllers forward_command_controller",),
+    ),
+    # ── JointState → ServoCommand (amendment 15: bring-up) ────────────────────────────────────────────────
+    ControllerSpec(
+        name="joint_hold_controller",
+        title="Joint hold controller",
+        box=JOINT_STATE,
+        runs_on="board",
+        summary="Holds a pose: the board's PD on the pose plus the gravity torque of a feed-forward model at "
+        "that pose. PD and feed-forward only, no integrator, no state: every tick sends the same command.",
+        target="robot_controllers.controllers.joint_hold:JointHoldController",
+        config_target="robot_controllers.controllers.joint_hold:JointHoldConfig",
+        prior_art=("ros2_control joint_trajectory_controller (holding its end)", "robot_msgs hold()"),
+    ),
+    ControllerSpec(
+        name="gravity_compensation_controller",
+        title="Gravity compensation controller",
+        box=JOINT_STATE,
+        runs_on="board",
+        summary="Holds the pose it is left at while a feed-forward model carries the weight: a weak board spring "
+        "to a setpoint that a moving joint drags along, so a hand can guide the arm and it stays where it is "
+        "let go. PD and feed-forward only; it also reports the spring torque as what the model is missing.",
+        target="robot_controllers.controllers.gravity_compensation:GravityCompensationController",
+        config_target="robot_controllers.controllers.gravity_compensation:GravityCompensationConfig",
+        prior_art=(
+            "gravity_compensation_controller_agent S006 / S007 (drag setpoint with hysteresis)",
+            "reBot demo 10 (speed-gated re-latch)",
+            "bam_gravity_comp",
+        ),
     ),
 )
 
