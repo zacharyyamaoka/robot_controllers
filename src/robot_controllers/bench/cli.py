@@ -15,6 +15,7 @@
                                 [--bus-ms 1.25 2.5 ...] [--jitter-ms 0] [--gains 1] [--speed nominal] [--joints N]
                                 [--no-board-pd] [--no-per-tick-gains] [--no-ff-field] [--max-rate 1000] [--json]
     robot-controllers bringup [--out PATH]
+    robot-controllers a-to-b [--out PATH]
 """
 
 from __future__ import annotations
@@ -140,6 +141,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     bringup.add_argument("--out", help="write the ledger here instead")
 
+    a_to_b = sub.add_parser(
+        "a-to-b",
+        help="the pendulum point-to-point rung, calibrated vs nominal -> results/a_to_b_pendulum/results.json",
+    )
+    a_to_b.add_argument("--out", help="write the ledger here instead")
+
     args, rest = parser.parse_known_args(argv)
     if args.command == "wandb":
         from robot_controllers.tracking.wandb_log import main as wandb_main
@@ -149,6 +156,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"unrecognized arguments: {' '.join(rest)}")
     if args.command == "bringup":
         return _bringup(args)
+    if args.command == "a-to-b":
+        return _a_to_b(args)
     if args.command == "calibrate":
         return _calibrate(args)
     if args.command == "touch":
@@ -435,6 +444,26 @@ def _recommend(args: argparse.Namespace) -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+def _a_to_b(args: argparse.Namespace) -> int:
+    """Run the pendulum A-to-B rung (CONTRACT amendment 16) and write its ledger; exit 1 when the summary is red."""
+    import json
+
+    from robot_controllers.bench import a_to_b
+    from robot_controllers.bench.calibration_record import calibrated_params, twin_calibration_record
+
+    record = twin_calibration_record()
+    path = a_to_b.write_a_to_b_ledger(calibrated_params(record), record.to_dict(), args.out)
+    document = json.loads(path.read_text())
+    for row in document["a_to_b"]["rows"]:
+        verdict = ("caught" if not row["passed"] else "NOT CAUGHT") if row["mutant"] else ("pass" if row["passed"] else "fail")
+        metrics = row["metrics"]
+        print(f"{row['variant']:<11} {row['speed_fraction']:>4.0%}  {verdict:<10} tracking p95 "
+              f"{metrics['tracking_p95_deg']:.3f}°  settle {metrics['settle_error_deg']:.3f}°  "
+              f"peak {metrics['peak_torque_nm']:.2f} N·m")
+    print(f"wrote {path}")
+    return 0 if all(value for key, value in document["summary"].items() if isinstance(value, bool)) else 1
 
 
 def _bringup(args: argparse.Namespace) -> int:

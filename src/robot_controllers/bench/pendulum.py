@@ -263,6 +263,29 @@ HOLD_STIFFNESS_NM_RAD = 700.0
 HOLD_DAMPING_NM_S_RAD = 17.2
 
 
+# ── point-to-point moves (results/a_to_b_pendulum, bench/a_to_b.py; additions only) ─────────────────────────────
+
+# robotparts parts/jmc-60asm200-5-1024c part.py: JMC's page "Max.speed (RPM) 3200"
+MOTOR_MAX_SPEED_RPM = 3200.0
+# WHY a second cap beside the datasheet's 12.61: CAN 11's board is CONFIGURED to 4.0 N·m today (Milestone 1, real
+# board, 2026-12-10), below the ~4.66 N·m the rig needs to hold the link horizontal. The a-to-b rung runs on that
+# cap, because that is what the real joint will do; raising it is a board setting, not a controller's call.
+BOARD_CONFIGURED_TORQUE_CAP_NM = 4.0
+
+
+def pendulum_max_speed_rad_s() -> float:
+    """The joint's speed limit from the datasheets (rad/s at the output): motor max 3200 r/min through the 10:1 =
+    33.5 rad/s (robot_joint_limits `rules.motor_speed`)."""
+    return MOTOR_MAX_SPEED_RPM * 2.0 * math.pi / 60.0 / GEAR_RATIO
+
+
+def pendulum_board_config_at_configured_cap() -> BoardConfig:
+    """CAN 11's board as it is configured today: `pendulum_board_config()` with the 4.0 N·m torque cap."""
+    from dataclasses import replace
+
+    return replace(pendulum_board_config(), torque_cap_nm=(BOARD_CONFIGURED_TORQUE_CAP_NM,))
+
+
 def pendulum_torque_cap_nm() -> float:
     """The joint's torque cap from the datasheets (N·m at the output): motor peak × ratio × efficiency, unless
     the gearbox's peak rating or the board's peak current × the torque coefficient × ratio is lower. Here the
