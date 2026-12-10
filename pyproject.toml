@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "robot-controllers"
-version = "0.1.0"
+version = "0.2.0"
 description = "Robot controllers as black boxes: robot_msgs in, ServoCommand out, each benchmarked on a ladder of rungs for performance and cost."
 readme = "README.md"
 license = "MIT"

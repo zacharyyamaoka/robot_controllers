@@ -25,7 +25,7 @@ from robot_controllers.core import (
 )
 from robot_controllers.registry import BOXES, CONTROLLERS, box_by_slug, controller, in_box
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "BOXES",
