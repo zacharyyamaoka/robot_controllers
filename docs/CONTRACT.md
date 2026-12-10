@@ -2064,8 +2064,10 @@ joint's true angle on the twin; degrees wherever a person reads an angle.
 
 ### 16.2 The cap, the limits and the moves
 
-- The cap is CAN 11's configured **4.0 N·m** (`BOARD_CONFIGURED_TORQUE_CAP_NM`, Milestone 1), not the datasheet's
-  12.61: that is what the real joint does today. Holding horizontal needs 4.25 N·m on the twin (4.66 on the rig), so
+- The cap is **4.0 N·m** (`A_TO_B_TORQUE_CAP_NM`), what CAN 11 ran under at Milestone 1, not the datasheet's
+  12.61. Amended 2026-12-10 (Milestone 2): the real joint's cap is now the datasheet value
+  (`BOARD_CONFIGURED_TORQUE_CAP_NM` = 12.416 N·m, the hardware folder's `cap_nm`), so 4.0 is this rung's own
+  planning cap and its results read "under a 4.0 N·m cap", no longer "at the joint's limit". Holding horizontal needs 4.25 N·m on the twin (4.66 on the rig), so
   the tour stays within ±20° of the bottom: `(0, 20, −20, 10, −10, 0)`°, moves of 20, 40, 30, 20 and 10°.
 - `move_limits(params)` (robot_joint_limits' rules): velocity = 3200 r/min / 10 = 33.5 rad/s (`motor_speed`);
   acceleration = (cap × 0.75 − Coulomb − worst gravity on the tour) / inertia, board torque

@@ -19,7 +19,11 @@ sim2real `CalibrationRecord`, applied by its own `apply`). Same moves, same PD, 
   `apply(nominal, record)` return, so this module never imports sim2real (it is a test-only dependency).
 - **The feed-forward** (`ParamsFeedforward`, board torque): [m·r·g·sin(q − zero) + (link + armature)·q̈ + viscous·q̇ +
   Coulomb·tanh(q̇ / 0.05)] / kt_scale. The hold after each move sends its static part, the gravity term.
-- **The cap.** The board's configured 4.0 N·m (`BOARD_CONFIGURED_TORQUE_CAP_NM`), not the datasheet's 12.61: holding
+- **The cap.** 4.0 N·m (`A_TO_B_TORQUE_CAP_NM`): the cap CAN 11 ran under when this rung was built (v0.2), not the
+  datasheet's 12.61. Since 2026-12-10 the real joint's cap is the datasheet value
+  (`pendulum.BOARD_CONFIGURED_TORQUE_CAP_NM`, 12.416), so 4.0 here is this rung's own planning cap and no longer a
+  limit of the joint: every result below still holds as "under a 4.0 N·m cap", and re-planning on the new cap
+  (moves through horizontal, higher acceleration) is a new rung, not an edit of this one. Under 4.0, holding
   the link horizontal takes 4.25 N·m on the twin (4.66 on the rig), so no move may end at or pass through horizontal.
   The tour stays within ±20° of the bottom: moving up through 1.08 N·m of friction with a quarter of the cap kept for
   the feedback leaves about 27° (asin((3.0 − 1.08) / 4.25)); ±20° keeps room to accelerate.
@@ -42,7 +46,7 @@ import json
 import math
 import platform
 import socket
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -53,14 +57,13 @@ from robot_msgs.trajectory import JointTrajectory
 from robot_controllers.bench.bringup import _host_loop, _round
 from robot_controllers.bench.bringup import TIMING as HOST_TIMING
 from robot_controllers.bench.pendulum import (
-    BOARD_CONFIGURED_TORQUE_CAP_NM,
     BOTTOM_RAD,
     HOLD_DAMPING_NM_S_RAD,
     HOLD_STIFFNESS_NM_RAD,
     PENDULUM_JOINTS,
     PENDULUM_TRUTH,
     PendulumPlant,
-    pendulum_board_config_at_configured_cap,
+    pendulum_board_config,
     pendulum_hold_feedback,
     pendulum_max_speed_rad_s,
 )
@@ -84,6 +87,10 @@ DWELL_S = 1.0  # the hold after every move
 SETTLE_WINDOW_S = 0.25  # a move's settle error is read over the last 0.25 s of its dwell
 SAMPLE_S = 0.005  # trajectory samples
 FEEDBACK_RESERVE = 0.25  # the share of the cap the limits leave to the PD
+# WHY this rung keeps 4.0 N·m as its own number (2026-12-10, Milestone 2): it was planned, simulated and judged under the cap
+# CAN 11 ran then, and its ruler (tests/test_a_to_b_pendulum.py) and ledger are frozen on it. The real joint's cap is now the
+# datasheet value (pendulum.BOARD_CONFIGURED_TORQUE_CAP_NM), so this is a planning cap, no longer the joint's limit.
+A_TO_B_TORQUE_CAP_NM = 4.0
 VIBRATION_MODE_HZ = 10.0  # robot_joint_limits' example f1, unmeasured on CAN 11
 # WHY 0.002 rad/s and not the identified FF_MODEL's 0.05: the Coulomb term is evaluated on the PLAN's velocity (no
 # measured noise to chatter on), and with a 0.05 band it fades over the start and end of every slow move, so the
@@ -198,7 +205,7 @@ def move_limits(params: dict[str, float], tour_deg: tuple[float, ...] = TOUR_DEG
     model = ParamsFeedforward.from_params(params)
     worst = max(abs(math.sin(math.radians(angle) + BOTTOM_RAD - model.gravity_zero_rad)) for angle in tour_deg)
     budget = (
-        BOARD_CONFIGURED_TORQUE_CAP_NM * (1.0 - FEEDBACK_RESERVE)
+        A_TO_B_TORQUE_CAP_NM * (1.0 - FEEDBACK_RESERVE)
         - model.coulomb_nm / model.kt_scale
         - model.gravity_nm * worst / model.kt_scale
     )
@@ -328,7 +335,7 @@ def run_a_to_b(
         if command.feedforward_effort is not None:
             commanded_ff.append(float(np.max(np.abs(command.feedforward_effort))))
 
-    plant = PendulumPlant(board_config=pendulum_board_config_at_configured_cap())
+    plant = PendulumPlant(board_config=replace(pendulum_board_config(), torque_cap_nm=(A_TO_B_TORQUE_CAP_NM,)))
     plant.reset(Scene(start_q=(_pose(TOUR_DEG[0]),)), seed, timing=HOST_TIMING, duration_s=duration)
     _host_loop(plant, duration, seed, controller_at, on_command)
 
@@ -375,7 +382,7 @@ def run_a_to_b(
         "velocity_limit_rad_s": scaled.velocity_rad_s,
         "acceleration_limit_rad_s2": scaled.acceleration_rad_s2,
         "jerk_limit_rad_s3": scaled.jerk_rad_s3,
-        "torque_cap_nm": BOARD_CONFIGURED_TORQUE_CAP_NM,
+        "torque_cap_nm": A_TO_B_TORQUE_CAP_NM,
     }
     row: dict[str, Any] = {
         "variant": variant,
@@ -414,7 +421,7 @@ def gates_for(row: dict[str, Any]) -> list[Any]:
         judge(Gate("saturation_share", "==", 0.0, "the board never clips at its 4.0 N.m cap"),
               metrics["saturation_share"]),
         judge(Gate("feedforward_over_cap", "<=", 1.0, "no feed-forward asks more than the cap"),
-              metrics["feedforward_peak_nm"] / BOARD_CONFIGURED_TORQUE_CAP_NM),
+              metrics["feedforward_peak_nm"] / A_TO_B_TORQUE_CAP_NM),
         judge(Gate("acceleration_over_limit", "<=", tolerance, "the move stays inside the generator's acceleration limit"),
               metrics["commanded_acceleration_rad_s2"] / metrics["acceleration_limit_rad_s2"]),
         judge(Gate("jerk_over_limit", "<=", tolerance, "the move stays inside the generator's jerk limit"),
@@ -452,7 +459,7 @@ def _nominal_plan_finding() -> dict[str, float]:
     return {
         "nominal_acceleration_limit_rad_s2": nominal.acceleration_rad_s2,
         "true_torque_needed_nm": needed / truth.kt_scale,
-        "torque_cap_nm": BOARD_CONFIGURED_TORQUE_CAP_NM,
+        "torque_cap_nm": A_TO_B_TORQUE_CAP_NM,
     }
 
 
@@ -480,7 +487,7 @@ def a_to_b_document(calibrated_params: dict[str, float], record: dict[str, Any])
         },
         "plant": {
             "name": "pendulum",
-            "torque_cap_nm": BOARD_CONFIGURED_TORQUE_CAP_NM,
+            "torque_cap_nm": A_TO_B_TORQUE_CAP_NM,
             "feedback": {"kp_nm_rad": HOLD_STIFFNESS_NM_RAD, "kd_nm_s_rad": HOLD_DAMPING_NM_S_RAD},
             "host": {"rate_hz": 1.0 / HOST_TIMING.period_s, "jitter_s": HOST_TIMING.jitter_s},
             "lookahead_s": LOOKAHEAD_S,

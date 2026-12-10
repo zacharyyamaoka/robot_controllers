@@ -267,10 +267,20 @@ HOLD_DAMPING_NM_S_RAD = 17.2
 
 # robotparts parts/jmc-60asm200-5-1024c part.py: JMC's page "Max.speed (RPM) 3200"
 MOTOR_MAX_SPEED_RPM = 3200.0
-# WHY a second cap beside the datasheet's 12.61: CAN 11's board is CONFIGURED to 4.0 N·m today (Milestone 1, real
-# board, 2026-12-10), below the ~4.66 N·m the rig needs to hold the link horizontal. The a-to-b rung runs on that
-# cap, because that is what the real joint will do; raising it is a board setting, not a controller's call.
-BOARD_CONFIGURED_TORQUE_CAP_NM = 4.0
+# The torque cap the real CAN 11 joint runs under (its hardware folder's cap_nm of record).
+# WHY 12.416 and not a chosen number (Zach, 2026-11-13: a torque cap is the motor datasheet's PEAK × gear ratio ×
+# gearbox efficiency, bounded by the gearbox rating and the board's current × Kt, never a hand-set conservative
+# value): it is robot_models compose_servo(jmc-60asm200-5-1024c, stepperonline-ad60-g10-d14,
+# mjbots-moteus-r4-11).peak_torque = 1.28 × 10 × 0.97 on robotparts 2c836c0, the smallest of the three bounds (gearbox
+# max permissible 18 N·m; the board's servo.max_current_A × Kt ceiling read back 14.64 N·m on 2026-12-10). Cited, not
+# derived: this package depends on neither robotparts nor robot_models; bam_ws
+# src/core/bam_robot_descriptions tests/test_pendulum_from_parts.py recomputes the folder's value from the parts.
+# It was 4.0 until 2026-12-10 (Milestone 2): that was a HOST-side cap from CAN 11's old station schedule, never a
+# board config key, and below the ~4.66 N·m the rig needs to hold the link horizontal. The v0.2 a-to-b rung was
+# planned and judged under 4.0 and keeps that number as its own (`a_to_b.A_TO_B_TORQUE_CAP_NM`).
+# NOTE it is not `pendulum_torque_cap_nm()` (12.61): that one multiplies JMC's selection-list peak of 1.3 N·m, this
+# one robotparts' datasheet 1.28 N·m. The folder of record uses the robotparts value, so the real joint does too.
+BOARD_CONFIGURED_TORQUE_CAP_NM = 12.416
 
 
 def pendulum_max_speed_rad_s() -> float:
@@ -280,7 +290,8 @@ def pendulum_max_speed_rad_s() -> float:
 
 
 def pendulum_board_config_at_configured_cap() -> BoardConfig:
-    """CAN 11's board as it is configured today: `pendulum_board_config()` with the 4.0 N·m torque cap."""
+    """CAN 11's board as it is configured today: `pendulum_board_config()` with the hardware folder's torque cap
+    (`BOARD_CONFIGURED_TORQUE_CAP_NM`, 12.416 N·m since 2026-12-10)."""
     from dataclasses import replace
 
     return replace(pendulum_board_config(), torque_cap_nm=(BOARD_CONFIGURED_TORQUE_CAP_NM,))
