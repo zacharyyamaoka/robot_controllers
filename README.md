@@ -250,7 +250,7 @@ grade / layouts benches and their ledgers' inner fields, `recommend()`, the call
 Gate: 32 tests. The rulers written before each build stay beside it: `tests/test_bringup_pendulum_hold.py`
 (18), `tests/test_gravity_compensation.py` (19) and `tests/test_a_to_b_pendulum.py` (31). The a-to-b tests read sim2real's
 record contract from an installed `sim2real`, else from commit 130af5b of the clone at `$SIM2REAL_REPO` (default
-`/home/bam/sim2real`). Full suite: 1885 passed, 17 skipped (about 10 min; the C++ parity tests need a
+`/home/bam/sim2real`). Full suite: 1925 passed, 17 skipped (about 4 min; the C++ parity tests need a
 C++17 compiler, and on a machine whose `/archive` is read-only set `CALL_LOG_TEST_SCRATCH` to a writable folder). Rerun:
 
 ```bash
