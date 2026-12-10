@@ -1,0 +1,1521 @@
+{
+ "schema": "robot-controllers/a-to-b-1",
+ "generated": {
+  "commit": "62869883f61f",
+  "dirty": false,
+  "robot_msgs": "0.32.0 @ 55da77738bec",
+  "host": "bam-GPU",
+  "python": "3.14.6",
+  "mujoco": "3.11.0",
+  "date": "2026-12-10"
+ },
+ "plant": {
+  "name": "pendulum",
+  "torque_cap_nm": 4.0,
+  "feedback": {
+   "kp_nm_rad": 700.0,
+   "kd_nm_s_rad": 17.2
+  },
+  "host": {
+   "rate_hz": 100.0,
+   "jitter_s": 0.0003
+  },
+  "lookahead_s": 0.0055
+ },
+ "a_to_b": {
+  "rung": "B2.PendulumAToB",
+  "tour_deg": [
+   0.0,
+   20.0,
+   -20.0,
+   10.0,
+   -10.0,
+   0.0
+  ],
+  "speed_fractions": [
+   0.25,
+   0.5,
+   1.0
+  ],
+  "dwell_s": 1.0,
+  "settle_window_s": 0.25,
+  "limits": {
+   "velocity_rad_s": 33.5103,
+   "acceleration_rad_s2": 3.87863,
+   "jerk_rad_s3": 38.7863,
+   "torque_budget_nm": 0.447944
+  },
+  "bounds": {
+   "tracking_p95_deg": 0.075,
+   "settle_error_deg": 0.03
+  },
+  "nominal_params": {
+   "can11_hinge.gravity_moment": 0.475148,
+   "can11_hinge.link_inertia": 0.0609628,
+   "can11_hinge.armature": 0.0045,
+   "can11_hinge.coulomb_friction": 0.0,
+   "can11_hinge.viscous_friction": 0.0,
+   "can11_hinge.kt_scale": 1.0,
+   "can11_hinge.gravity_zero_angle": 0.263
+  },
+  "calibrated_params": {
+   "can11_hinge.gravity_moment": 0.450832,
+   "can11_hinge.link_inertia": 0.0609628,
+   "can11_hinge.armature": 0.0591472,
+   "can11_hinge.coulomb_friction": 1.12,
+   "can11_hinge.viscous_friction": 0.0873596,
+   "can11_hinge.kt_scale": 1.04,
+   "can11_hinge.gravity_zero_angle": 0.257822
+  },
+  "calibration_record": {
+   "schema": "sim2real.unit-calibration/1",
+   "unit": {
+    "unit_id": "moteus:can11-twin",
+    "board_uuid_prefix": "twin",
+    "part_ids": [
+     "jmc-60asm200-5-1024c",
+     "stepperonline-ad60-g10-d14",
+     "mjbots-moteus-r4-11"
+    ]
+   },
+   "description_hash": "sha256:9702ff97254c48f3ff96cd84969071ad84e6124df900af27cbbff2674ca697ab",
+   "created_utc": "2026-12-10T00:00:00Z",
+   "values": {
+    "can11_hinge.armature": {
+     "value": 0.0591472,
+     "unit": "kg.m^2",
+     "basis": "identified",
+     "source_run": "twin:PENDULUM_TRUTH",
+     "date": "2026-12-10"
+    },
+    "can11_hinge.coulomb_friction": {
+     "value": 1.12,
+     "unit": "N.m",
+     "basis": "identified",
+     "source_run": "twin:PENDULUM_TRUTH",
+     "date": "2026-12-10"
+    },
+    "can11_hinge.gravity_moment": {
+     "value": 0.450832,
+     "unit": "kg.m",
+     "basis": "identified",
+     "source_run": "twin:PENDULUM_TRUTH",
+     "date": "2026-12-10"
+    },
+    "can11_hinge.gravity_zero_angle": {
+     "value": 0.257822,
+     "unit": "rad",
+     "basis": "identified",
+     "source_run": "twin:PENDULUM_TRUTH",
+     "date": "2026-12-10"
+    },
+    "can11_hinge.kt_scale": {
+     "value": 1.04,
+     "unit": "1",
+     "basis": "identified",
+     "source_run": "twin:PENDULUM_TRUTH",
+     "date": "2026-12-10"
+    },
+    "can11_hinge.viscous_friction": {
+     "value": 0.0873596,
+     "unit": "N.m.s/rad",
+     "basis": "identified",
+     "source_run": "twin:PENDULUM_TRUTH",
+     "date": "2026-12-10"
+    }
+   },
+   "source_run": "robot_controllers bench.pendulum PENDULUM_TRUTH (the twin's hidden plant)",
+   "note": "what a perfect calibration of the CAN 11 twin finds; the a-to-b rung's calibrated model"
+  },
+  "nominal_plan": {
+   "nominal_acceleration_limit_rad_s2": 21.4744,
+   "true_torque_needed_nm": 5.03215,
+   "torque_cap_nm": 4.0
+  },
+  "rows": [
+   {
+    "variant": "calibrated",
+    "mutant": false,
+    "speed_fraction": 0.25,
+    "seed": 0,
+    "duration_s": 22.2324,
+    "feedforward": {
+     "gravity_nm": 4.42266,
+     "gravity_zero_rad": 0.257822,
+     "inertia_kg_m2": 0.12011,
+     "coulomb_nm": 1.12,
+     "viscous_nm_s_rad": 0.0873596,
+     "kt_scale": 1.04
+    },
+    "moves": [
+     {
+      "from_deg": 0.0,
+      "to_deg": 20.0,
+      "duration_s": 3.25727,
+      "peak_velocity_deg_s": 11.5127,
+      "tracking_p95_deg": 0.00724323,
+      "tracking_max_deg": 0.00777106,
+      "settle_error_deg": 0.00766599,
+      "settle_speed_deg_s": 0.000107071
+     },
+     {
+      "from_deg": 20.0,
+      "to_deg": -20.0,
+      "duration_s": 4.1039,
+      "peak_velocity_deg_s": 18.2753,
+      "tracking_p95_deg": 0.0111917,
+      "tracking_max_deg": 0.0121921,
+      "settle_error_deg": 0.00775977,
+      "settle_speed_deg_s": 0.000108829
+     },
+     {
+      "from_deg": -20.0,
+      "to_deg": 10.0,
+      "duration_s": 3.72864,
+      "peak_velocity_deg_s": 15.0859,
+      "tracking_p95_deg": 0.00925554,
+      "tracking_max_deg": 0.0103312,
+      "settle_error_deg": 0.00747576,
+      "settle_speed_deg_s": 0.000103387
+     },
+     {
+      "from_deg": 10.0,
+      "to_deg": -10.0,
+      "duration_s": 3.25727,
+      "peak_velocity_deg_s": 11.5127,
+      "tracking_p95_deg": 0.00718308,
+      "tracking_max_deg": 0.00804614,
+      "settle_error_deg": 0.0075659,
+      "settle_speed_deg_s": 0.000105143
+     },
+     {
+      "from_deg": -10.0,
+      "to_deg": 0.0,
+      "duration_s": 2.5853,
+      "peak_velocity_deg_s": 7.25251,
+      "tracking_p95_deg": 0.00597139,
+      "tracking_max_deg": 0.00753934,
+      "settle_error_deg": 0.00731669,
+      "settle_speed_deg_s": 9.96839e-05
+     }
+    ],
+    "metrics": {
+     "tracking_p95_deg": 0.010005,
+     "tracking_max_deg": 0.0121921,
+     "settle_error_deg": 0.00775977,
+     "peak_torque_nm": 3.02659,
+     "feedforward_peak_nm": 2.53995,
+     "saturation_share": 0.0,
+     "commanded_velocity_rad_s": 0.318964,
+     "commanded_acceleration_rad_s2": 0.239322,
+     "commanded_jerk_rad_s3": 0.606036,
+     "velocity_limit_rad_s": 8.37758,
+     "acceleration_limit_rad_s2": 0.242414,
+     "jerk_limit_rad_s3": 0.606036,
+     "torque_cap_nm": 4.0
+    },
+    "gates": [
+     {
+      "metric": "tracking_p95_deg",
+      "op": "<=",
+      "value": 0.075,
+      "why": "follows the move within 0.075 deg (p95)",
+      "applies": "always",
+      "measured": 0.010005,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "settle_error_deg",
+      "op": "<=",
+      "value": 0.03,
+      "why": "lands on B, well inside the real board's 0.33 deg",
+      "applies": "always",
+      "measured": 0.00775977,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "saturation_share",
+      "op": "==",
+      "value": 0.0,
+      "why": "the board never clips at its 4.0 N.m cap",
+      "applies": "always",
+      "measured": 0.0,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "feedforward_over_cap",
+      "op": "<=",
+      "value": 1.0,
+      "why": "no feed-forward asks more than the cap",
+      "applies": "always",
+      "measured": 0.634986,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "acceleration_over_limit",
+      "op": "<=",
+      "value": 1.0,
+      "why": "the move stays inside the generator's acceleration limit",
+      "applies": "always",
+      "measured": 0.987242,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "jerk_over_limit",
+      "op": "<=",
+      "value": 1.0,
+      "why": "the move stays inside the generator's jerk limit",
+      "applies": "always",
+      "measured": 1.0,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "velocity_over_limit",
+      "op": "<=",
+      "value": 1.0,
+      "why": "the move stays inside the datasheet speed",
+      "applies": "always",
+      "measured": 0.0380735,
+      "passed": true,
+      "note": ""
+     }
+    ],
+    "passed": true
+   },
+   {
+    "variant": "calibrated",
+    "mutant": false,
+    "speed_fraction": 0.5,
+    "seed": 0,
+    "duration_s": 13.7662,
+    "feedforward": {
+     "gravity_nm": 4.42266,
+     "gravity_zero_rad": 0.257822,
+     "inertia_kg_m2": 0.12011,
+     "coulomb_nm": 1.12,
+     "viscous_nm_s_rad": 0.0873596,
+     "kt_scale": 1.04
+    },
+    "moves": [
+     {
+      "from_deg": 0.0,
+      "to_deg": 20.0,
+      "duration_s": 1.62863,
+      "peak_velocity_deg_s": 23.0254,
+      "tracking_p95_deg": 0.0147609,
+      "tracking_max_deg": 0.0156706,
+      "settle_error_deg": 0.0010497,
+      "settle_speed_deg_s": 6.61608e-06
+     },
+     {
+      "from_deg": 20.0,
+      "to_deg": -20.0,
+      "duration_s": 2.05195,
+      "peak_velocity_deg_s": 36.5505,
+      "tracking_p95_deg": 0.0227282,
+      "tracking_max_deg": 0.0233464,
+      "settle_error_deg": 0.000850746,
+      "settle_speed_deg_s": 8.34614e-06
+     },
+     {
+      "from_deg": -20.0,
+      "to_deg": 10.0,
+      "duration_s": 1.86432,
+      "peak_velocity_deg_s": 30.1715,
+      "tracking_p95_deg": 0.0196196,
+      "tracking_max_deg": 0.0205076,
+      "settle_error_deg": 0.000823627,
+      "settle_speed_deg_s": 2.90065e-06
+     },
+     {
+      "from_deg": 10.0,
+      "to_deg": -10.0,
+      "duration_s": 1.62863,
+      "peak_velocity_deg_s": 23.0254,
+      "tracking_p95_deg": 0.0151133,
+      "tracking_max_deg": 0.0160013,
+      "settle_error_deg": 0.000962932,
+      "settle_speed_deg_s": 4.66036e-06
+     },
+     {
+      "from_deg": -10.0,
+      "to_deg": 0.0,
+      "duration_s": 1.29265,
+      "peak_velocity_deg_s": 14.505,
+      "tracking_p95_deg": 0.0099489,
+      "tracking_max_deg": 0.0103485,
+      "settle_error_deg": 0.000673353,
+      "settle_speed_deg_s": 8.11633e-07
+     }
+    ],
+    "metrics": {
+     "tracking_p95_deg": 0.0212076,
+     "tracking_max_deg": 0.0233464,
+     "settle_error_deg": 0.0010497,
+     "peak_torque_nm": 3.09691,
+     "feedforward_peak_nm": 2.52127,
+     "saturation_share": 0.0,
+     "commanded_velocity_rad_s": 0.637927,
+     "commanded_acceleration_rad_s2": 0.957281,
+     "commanded_jerk_rad_s3": 4.84829,
+     "velocity_limit_rad_s": 16.7552,
+     "acceleration_limit_rad_s2": 0.969657,
+     "jerk_limit_rad_s3": 4.84829,
+     "torque_cap_nm": 4.0
+    },
+    "gates": [
+     {
+      "metric": "tracking_p95_deg",
+      "op": "<=",
+      "value": 0.075,
+      "why": "follows the move within 0.075 deg (p95)",
+      "applies": "always",
+      "measured": 0.0212076,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "settle_error_deg",
+      "op": "<=",
+      "value": 0.03,
+      "why": "lands on B, well inside the real board's 0.33 deg",
+      "applies": "always",
+      "measured": 0.0010497,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "saturation_share",
+      "op": "==",
+      "value": 0.0,
+      "why": "the board never clips at its 4.0 N.m cap",
+      "applies": "always",
+      "measured": 0.0,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "feedforward_over_cap",
+      "op": "<=",
+      "value": 1.0,
+      "why": "no feed-forward asks more than the cap",
+      "applies": "always",
+      "measured": 0.630317,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "acceleration_over_limit",
+      "op": "<=",
+      "value": 1.0,
+      "why": "the move stays inside the generator's acceleration limit",
+      "applies": "always",
+      "measured": 0.987237,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "jerk_over_limit",
+      "op": "<=",
+      "value": 1.0,
+      "why": "the move stays inside the generator's jerk limit",
+      "applies": "always",
+      "measured": 1.0,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "velocity_over_limit",
+      "op": "<=",
+      "value": 1.0,
+      "why": "the move stays inside the datasheet speed",
+      "applies": "always",
+      "measured": 0.0380735,
+      "passed": true,
+      "note": ""
+     }
+    ],
+    "passed": true
+   },
+   {
+    "variant": "calibrated",
+    "mutant": false,
+    "speed_fraction": 1.0,
+    "seed": 0,
+    "duration_s": 9.53309,
+    "feedforward": {
+     "gravity_nm": 4.42266,
+     "gravity_zero_rad": 0.257822,
+     "inertia_kg_m2": 0.12011,
+     "coulomb_nm": 1.12,
+     "viscous_nm_s_rad": 0.0873596,
+     "kt_scale": 1.04
+    },
+    "moves": [
+     {
+      "from_deg": 0.0,
+      "to_deg": 20.0,
+      "duration_s": 0.814317,
+      "peak_velocity_deg_s": 46.0483,
+      "tracking_p95_deg": 0.0361206,
+      "tracking_max_deg": 0.0380104,
+      "settle_error_deg": 0.00731607,
+      "settle_speed_deg_s": 0.000127285
+     },
+     {
+      "from_deg": 20.0,
+      "to_deg": -20.0,
+      "duration_s": 1.02598,
+      "peak_velocity_deg_s": 73.0989,
+      "tracking_p95_deg": 0.0526405,
+      "tracking_max_deg": 0.0546014,
+      "settle_error_deg": 0.00740601,
+      "settle_speed_deg_s": 0.000125548
+     },
+     {
+      "from_deg": -20.0,
+      "to_deg": 10.0,
+      "duration_s": 0.93216,
+      "peak_velocity_deg_s": 60.3431,
+      "tracking_p95_deg": 0.046369,
+      "tracking_max_deg": 0.0491301,
+      "settle_error_deg": 0.0075898,
+      "settle_speed_deg_s": 0.00013104
+     },
+     {
+      "from_deg": 10.0,
+      "to_deg": -10.0,
+      "duration_s": 0.814317,
+      "peak_velocity_deg_s": 46.0483,
+      "tracking_p95_deg": 0.0365541,
+      "tracking_max_deg": 0.0385895,
+      "settle_error_deg": 0.00737817,
+      "settle_speed_deg_s": 9.59805e-05
+     },
+     {
+      "from_deg": -10.0,
+      "to_deg": 0.0,
+      "duration_s": 0.646324,
+      "peak_velocity_deg_s": 29.0084,
+      "tracking_p95_deg": 0.0253351,
+      "tracking_max_deg": 0.0258932,
+      "settle_error_deg": 0.00641335,
+      "settle_speed_deg_s": 0.000101348
+     }
+    ],
+    "metrics": {
+     "tracking_p95_deg": 0.0484069,
+     "tracking_max_deg": 0.0546014,
+     "settle_error_deg": 0.0075898,
+     "peak_torque_nm": 3.041,
+     "feedforward_peak_nm": 2.46797,
+     "saturation_share": 0.0,
+     "commanded_velocity_rad_s": 1.27582,
+     "commanded_acceleration_rad_s2": 3.82911,
+     "commanded_jerk_rad_s3": 38.7863,
+     "velocity_limit_rad_s": 33.5103,
+     "acceleration_limit_rad_s2": 3.87863,
+     "jerk_limit_rad_s3": 38.7863,
+     "torque_cap_nm": 4.0
+    },
+    "gates": [
+     {
+      "metric": "tracking_p95_deg",
+      "op": "<=",
+      "value": 0.075,
+      "why": "follows the move within 0.075 deg (p95)",
+      "applies": "always",
+      "measured": 0.0484069,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "settle_error_deg",
+      "op": "<=",
+      "value": 0.03,
+      "why": "lands on B, well inside the real board's 0.33 deg",
+      "applies": "always",
+      "measured": 0.0075898,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "saturation_share",
+      "op": "==",
+      "value": 0.0,
+      "why": "the board never clips at its 4.0 N.m cap",
+      "applies": "always",
+      "measured": 0.0,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "feedforward_over_cap",
+      "op": "<=",
+      "value": 1.0,
+      "why": "no feed-forward asks more than the cap",
+      "applies": "always",
+      "measured": 0.616992,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "acceleration_over_limit",
+      "op": "<=",
+      "value": 1.0,
+      "why": "the move stays inside the generator's acceleration limit",
+      "applies": "always",
+      "measured": 0.987233,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "jerk_over_limit",
+      "op": "<=",
+      "value": 1.0,
+      "why": "the move stays inside the generator's jerk limit",
+      "applies": "always",
+      "measured": 1.0,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "velocity_over_limit",
+      "op": "<=",
+      "value": 1.0,
+      "why": "the move stays inside the datasheet speed",
+      "applies": "always",
+      "measured": 0.0380724,
+      "passed": true,
+      "note": ""
+     }
+    ],
+    "passed": true
+   },
+   {
+    "variant": "nominal",
+    "mutant": false,
+    "speed_fraction": 0.25,
+    "seed": 0,
+    "duration_s": 22.2324,
+    "feedforward": {
+     "gravity_nm": 4.6612,
+     "gravity_zero_rad": 0.263,
+     "inertia_kg_m2": 0.0654628,
+     "coulomb_nm": 0.0,
+     "viscous_nm_s_rad": 0.0,
+     "kt_scale": 1.0
+    },
+    "moves": [
+     {
+      "from_deg": 0.0,
+      "to_deg": 20.0,
+      "duration_s": 3.25727,
+      "peak_velocity_deg_s": 11.5127,
+      "tracking_p95_deg": 0.0898714,
+      "tracking_max_deg": 0.0901553,
+      "settle_error_deg": 0.0772147,
+      "settle_speed_deg_s": 0.00132621
+     },
+     {
+      "from_deg": 20.0,
+      "to_deg": -20.0,
+      "duration_s": 4.1039,
+      "peak_velocity_deg_s": 18.2753,
+      "tracking_p95_deg": 0.0972995,
+      "tracking_max_deg": 0.0980642,
+      "settle_error_deg": 0.0729862,
+      "settle_speed_deg_s": 0.00131235
+     },
+     {
+      "from_deg": -20.0,
+      "to_deg": 10.0,
+      "duration_s": 3.72864,
+      "peak_velocity_deg_s": 15.0859,
+      "tracking_p95_deg": 0.100575,
+      "tracking_max_deg": 0.101305,
+      "settle_error_deg": 0.0815264,
+      "settle_speed_deg_s": 0.00130324
+     },
+     {
+      "from_deg": 10.0,
+      "to_deg": -10.0,
+      "duration_s": 3.25727,
+      "peak_velocity_deg_s": 11.5127,
+      "tracking_p95_deg": 0.0915105,
+      "tracking_max_deg": 0.0922109,
+      "settle_error_deg": 0.0792592,
+      "settle_speed_deg_s": 0.00132529
+     },
+     {
+      "from_deg": -10.0,
+      "to_deg": 0.0,
+      "duration_s": 2.5853,
+      "peak_velocity_deg_s": 7.25251,
+      "tracking_p95_deg": 0.0951902,
+      "tracking_max_deg": 0.0955856,
+      "settle_error_deg": 0.0877736,
+      "settle_speed_deg_s": 0.00131168
+     }
+    ],
+    "metrics": {
+     "tracking_p95_deg": 0.097251,
+     "tracking_max_deg": 0.101305,
+     "settle_error_deg": 0.0877736,
+     "peak_torque_nm": 3.03271,
+     "feedforward_peak_nm": 1.59422,
+     "saturation_share": 0.0,
+     "commanded_velocity_rad_s": 0.318964,
+     "commanded_acceleration_rad_s2": 0.239322,
+     "commanded_jerk_rad_s3": 0.606036,
+     "velocity_limit_rad_s": 8.37758,
+     "acceleration_limit_rad_s2": 0.242414,
+     "jerk_limit_rad_s3": 0.606036,
+     "torque_cap_nm": 4.0
+    },
+    "gates": [
+     {
+      "metric": "tracking_p95_deg",
+      "op": "<=",
+      "value": 0.075,
+      "why": "follows the move within 0.075 deg (p95)",
+      "applies": "always",
+      "measured": 0.097251,
+      "passed": false,
+      "note": ""
+     },
+     {
+      "metric": "settle_error_deg",
+      "op": "<=",
+      "value": 0.03,
+      "why": "lands on B, well inside the real board's 0.33 deg",
+      "applies": "always",
+      "measured": 0.0877736,
+      "passed": false,
+      "note": ""
+     },
+     {
+      "metric": "saturation_share",
+      "op": "==",
+      "value": 0.0,
+      "why": "the board never clips at its 4.0 N.m cap",
+      "applies": "always",
+      "measured": 0.0,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "feedforward_over_cap",
+      "op": "<=",
+      "value": 1.0,
+      "why": "no feed-forward asks more than the cap",
+      "applies": "always",
+      "measured": 0.398556,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "acceleration_over_limit",
+      "op": "<=",
+      "value": 1.0,
+      "why": "the move stays inside the generator's acceleration limit",
+      "applies": "always",
+      "measured": 0.987242,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "jerk_over_limit",
+      "op": "<=",
+      "value": 1.0,
+      "why": "the move stays inside the generator's jerk limit",
+      "applies": "always",
+      "measured": 1.0,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "velocity_over_limit",
+      "op": "<=",
+      "value": 1.0,
+      "why": "the move stays inside the datasheet speed",
+      "applies": "always",
+      "measured": 0.0380735,
+      "passed": true,
+      "note": ""
+     }
+    ],
+    "passed": false
+   },
+   {
+    "variant": "nominal",
+    "mutant": false,
+    "speed_fraction": 0.5,
+    "seed": 0,
+    "duration_s": 13.7662,
+    "feedforward": {
+     "gravity_nm": 4.6612,
+     "gravity_zero_rad": 0.263,
+     "inertia_kg_m2": 0.0654628,
+     "coulomb_nm": 0.0,
+     "viscous_nm_s_rad": 0.0,
+     "kt_scale": 1.0
+    },
+    "moves": [
+     {
+      "from_deg": 0.0,
+      "to_deg": 20.0,
+      "duration_s": 1.62863,
+      "peak_velocity_deg_s": 23.0254,
+      "tracking_p95_deg": 0.0933284,
+      "tracking_max_deg": 0.0937722,
+      "settle_error_deg": 0.0750748,
+      "settle_speed_deg_s": 0.00129273
+     },
+     {
+      "from_deg": 20.0,
+      "to_deg": -20.0,
+      "duration_s": 2.05195,
+      "peak_velocity_deg_s": 36.5505,
+      "tracking_p95_deg": 0.101698,
+      "tracking_max_deg": 0.102675,
+      "settle_error_deg": 0.0723275,
+      "settle_speed_deg_s": 0.0013123
+     },
+     {
+      "from_deg": -20.0,
+      "to_deg": 10.0,
+      "duration_s": 1.86432,
+      "peak_velocity_deg_s": 30.1715,
+      "tracking_p95_deg": 0.104815,
+      "tracking_max_deg": 0.10586,
+      "settle_error_deg": 0.0813593,
+      "settle_speed_deg_s": 0.00130322
+     },
+     {
+      "from_deg": 10.0,
+      "to_deg": -10.0,
+      "duration_s": 1.62863,
+      "peak_velocity_deg_s": 23.0254,
+      "tracking_p95_deg": 0.0953861,
+      "tracking_max_deg": 0.0958377,
+      "settle_error_deg": 0.0771799,
+      "settle_speed_deg_s": 0.0012918
+     },
+     {
+      "from_deg": -10.0,
+      "to_deg": 0.0,
+      "duration_s": 1.29265,
+      "peak_velocity_deg_s": 14.505,
+      "tracking_p95_deg": 0.0980469,
+      "tracking_max_deg": 0.0986226,
+      "settle_error_deg": 0.0871814,
+      "settle_speed_deg_s": 0.00131163
+     }
+    ],
+    "metrics": {
+     "tracking_p95_deg": 0.101216,
+     "tracking_max_deg": 0.10586,
+     "settle_error_deg": 0.0871814,
+     "peak_torque_nm": 3.09835,
+     "feedforward_peak_nm": 1.59422,
+     "saturation_share": 0.0,
+     "commanded_velocity_rad_s": 0.637927,
+     "commanded_acceleration_rad_s2": 0.957281,
+     "commanded_jerk_rad_s3": 4.84829,
+     "velocity_limit_rad_s": 16.7552,
+     "acceleration_limit_rad_s2": 0.969657,
+     "jerk_limit_rad_s3": 4.84829,
+     "torque_cap_nm": 4.0
+    },
+    "gates": [
+     {
+      "metric": "tracking_p95_deg",
+      "op": "<=",
+      "value": 0.075,
+      "why": "follows the move within 0.075 deg (p95)",
+      "applies": "always",
+      "measured": 0.101216,
+      "passed": false,
+      "note": ""
+     },
+     {
+      "metric": "settle_error_deg",
+      "op": "<=",
+      "value": 0.03,
+      "why": "lands on B, well inside the real board's 0.33 deg",
+      "applies": "always",
+      "measured": 0.0871814,
+      "passed": false,
+      "note": ""
+     },
+     {
+      "metric": "saturation_share",
+      "op": "==",
+      "value": 0.0,
+      "why": "the board never clips at its 4.0 N.m cap",
+      "applies": "always",
+      "measured": 0.0,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "feedforward_over_cap",
+      "op": "<=",
+      "value": 1.0,
+      "why": "no feed-forward asks more than the cap",
+      "applies": "always",
+      "measured": 0.398556,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "acceleration_over_limit",
+      "op": "<=",
+      "value": 1.0,
+      "why": "the move stays inside the generator's acceleration limit",
+      "applies": "always",
+      "measured": 0.987237,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "jerk_over_limit",
+      "op": "<=",
+      "value": 1.0,
+      "why": "the move stays inside the generator's jerk limit",
+      "applies": "always",
+      "measured": 1.0,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "velocity_over_limit",
+      "op": "<=",
+      "value": 1.0,
+      "why": "the move stays inside the datasheet speed",
+      "applies": "always",
+      "measured": 0.0380735,
+      "passed": true,
+      "note": ""
+     }
+    ],
+    "passed": false
+   },
+   {
+    "variant": "nominal",
+    "mutant": false,
+    "speed_fraction": 1.0,
+    "seed": 0,
+    "duration_s": 9.53309,
+    "feedforward": {
+     "gravity_nm": 4.6612,
+     "gravity_zero_rad": 0.263,
+     "inertia_kg_m2": 0.0654628,
+     "coulomb_nm": 0.0,
+     "viscous_nm_s_rad": 0.0,
+     "kt_scale": 1.0
+    },
+    "moves": [
+     {
+      "from_deg": 0.0,
+      "to_deg": 20.0,
+      "duration_s": 0.814317,
+      "peak_velocity_deg_s": 46.0483,
+      "tracking_p95_deg": 0.110961,
+      "tracking_max_deg": 0.111923,
+      "settle_error_deg": 0.0641598,
+      "settle_speed_deg_s": 0.00112531
+     },
+     {
+      "from_deg": 20.0,
+      "to_deg": -20.0,
+      "duration_s": 1.02598,
+      "peak_velocity_deg_s": 73.0989,
+      "tracking_p95_deg": 0.123124,
+      "tracking_max_deg": 0.124732,
+      "settle_error_deg": 0.0602421,
+      "settle_speed_deg_s": 0.00111148
+     },
+     {
+      "from_deg": -20.0,
+      "to_deg": 10.0,
+      "duration_s": 0.93216,
+      "peak_velocity_deg_s": 60.3431,
+      "tracking_p95_deg": 0.124308,
+      "tracking_max_deg": 0.125853,
+      "settle_error_deg": 0.070081,
+      "settle_speed_deg_s": 0.00113573
+     },
+     {
+      "from_deg": 10.0,
+      "to_deg": -10.0,
+      "duration_s": 0.814317,
+      "peak_velocity_deg_s": 46.0483,
+      "tracking_p95_deg": 0.113564,
+      "tracking_max_deg": 0.115566,
+      "settle_error_deg": 0.0662751,
+      "settle_speed_deg_s": 0.00112434
+     },
+     {
+      "from_deg": -10.0,
+      "to_deg": 0.0,
+      "duration_s": 0.646324,
+      "peak_velocity_deg_s": 29.0084,
+      "tracking_p95_deg": 0.112354,
+      "tracking_max_deg": 0.113727,
+      "settle_error_deg": 0.0766724,
+      "settle_speed_deg_s": 0.00114419
+     }
+    ],
+    "metrics": {
+     "tracking_p95_deg": 0.120569,
+     "tracking_max_deg": 0.125853,
+     "settle_error_deg": 0.0766724,
+     "peak_torque_nm": 2.94308,
+     "feedforward_peak_nm": 1.59422,
+     "saturation_share": 0.0,
+     "commanded_velocity_rad_s": 1.27582,
+     "commanded_acceleration_rad_s2": 3.82911,
+     "commanded_jerk_rad_s3": 38.7863,
+     "velocity_limit_rad_s": 33.5103,
+     "acceleration_limit_rad_s2": 3.87863,
+     "jerk_limit_rad_s3": 38.7863,
+     "torque_cap_nm": 4.0
+    },
+    "gates": [
+     {
+      "metric": "tracking_p95_deg",
+      "op": "<=",
+      "value": 0.075,
+      "why": "follows the move within 0.075 deg (p95)",
+      "applies": "always",
+      "measured": 0.120569,
+      "passed": false,
+      "note": ""
+     },
+     {
+      "metric": "settle_error_deg",
+      "op": "<=",
+      "value": 0.03,
+      "why": "lands on B, well inside the real board's 0.33 deg",
+      "applies": "always",
+      "measured": 0.0766724,
+      "passed": false,
+      "note": ""
+     },
+     {
+      "metric": "saturation_share",
+      "op": "==",
+      "value": 0.0,
+      "why": "the board never clips at its 4.0 N.m cap",
+      "applies": "always",
+      "measured": 0.0,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "feedforward_over_cap",
+      "op": "<=",
+      "value": 1.0,
+      "why": "no feed-forward asks more than the cap",
+      "applies": "always",
+      "measured": 0.398556,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "acceleration_over_limit",
+      "op": "<=",
+      "value": 1.0,
+      "why": "the move stays inside the generator's acceleration limit",
+      "applies": "always",
+      "measured": 0.987233,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "jerk_over_limit",
+      "op": "<=",
+      "value": 1.0,
+      "why": "the move stays inside the generator's jerk limit",
+      "applies": "always",
+      "measured": 1.0,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "velocity_over_limit",
+      "op": "<=",
+      "value": 1.0,
+      "why": "the move stays inside the datasheet speed",
+      "applies": "always",
+      "measured": 0.0380724,
+      "passed": true,
+      "note": ""
+     }
+    ],
+    "passed": false
+   },
+   {
+    "variant": "ff_zeroed",
+    "mutant": true,
+    "speed_fraction": 0.25,
+    "seed": 0,
+    "duration_s": 22.2324,
+    "feedforward": null,
+    "moves": [
+     {
+      "from_deg": 0.0,
+      "to_deg": 20.0,
+      "duration_s": 3.25727,
+      "peak_velocity_deg_s": 11.5127,
+      "tracking_p95_deg": 0.20577,
+      "tracking_max_deg": 0.207805,
+      "settle_error_deg": 0.206817,
+      "settle_speed_deg_s": 0.00132453
+     },
+     {
+      "from_deg": 20.0,
+      "to_deg": -20.0,
+      "duration_s": 4.1039,
+      "peak_velocity_deg_s": 18.2753,
+      "tracking_p95_deg": 0.202889,
+      "tracking_max_deg": 0.206483,
+      "settle_error_deg": 0.202607,
+      "settle_speed_deg_s": 0.00131071
+     },
+     {
+      "from_deg": -20.0,
+      "to_deg": 10.0,
+      "duration_s": 3.72864,
+      "peak_velocity_deg_s": 15.0859,
+      "tracking_p95_deg": 0.167262,
+      "tracking_max_deg": 0.202268,
+      "settle_error_deg": 0.14741,
+      "settle_speed_deg_s": 0.00130416
+     },
+     {
+      "from_deg": 10.0,
+      "to_deg": -10.0,
+      "duration_s": 3.25727,
+      "peak_velocity_deg_s": 11.5127,
+      "tracking_p95_deg": 0.144906,
+      "tracking_max_deg": 0.147084,
+      "settle_error_deg": 0.145168,
+      "settle_speed_deg_s": 0.00132622
+     },
+     {
+      "from_deg": -10.0,
+      "to_deg": 0.0,
+      "duration_s": 2.5853,
+      "peak_velocity_deg_s": 7.25251,
+      "tracking_p95_deg": 0.133063,
+      "tracking_max_deg": 0.144833,
+      "settle_error_deg": 0.0877474,
+      "settle_speed_deg_s": 0.00131168
+     }
+    ],
+    "metrics": {
+     "tracking_p95_deg": 0.20099,
+     "tracking_max_deg": 0.207805,
+     "settle_error_deg": 0.206817,
+     "peak_torque_nm": 2.99264,
+     "feedforward_peak_nm": 0.0,
+     "saturation_share": 0.0,
+     "commanded_velocity_rad_s": 0.318964,
+     "commanded_acceleration_rad_s2": 0.239322,
+     "commanded_jerk_rad_s3": 0.606036,
+     "velocity_limit_rad_s": 8.37758,
+     "acceleration_limit_rad_s2": 0.242414,
+     "jerk_limit_rad_s3": 0.606036,
+     "torque_cap_nm": 4.0
+    },
+    "gates": [
+     {
+      "metric": "tracking_p95_deg",
+      "op": "<=",
+      "value": 0.075,
+      "why": "follows the move within 0.075 deg (p95)",
+      "applies": "always",
+      "measured": 0.20099,
+      "passed": false,
+      "note": ""
+     },
+     {
+      "metric": "settle_error_deg",
+      "op": "<=",
+      "value": 0.03,
+      "why": "lands on B, well inside the real board's 0.33 deg",
+      "applies": "always",
+      "measured": 0.206817,
+      "passed": false,
+      "note": ""
+     },
+     {
+      "metric": "saturation_share",
+      "op": "==",
+      "value": 0.0,
+      "why": "the board never clips at its 4.0 N.m cap",
+      "applies": "always",
+      "measured": 0.0,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "feedforward_over_cap",
+      "op": "<=",
+      "value": 1.0,
+      "why": "no feed-forward asks more than the cap",
+      "applies": "always",
+      "measured": 0.0,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "acceleration_over_limit",
+      "op": "<=",
+      "value": 1.0,
+      "why": "the move stays inside the generator's acceleration limit",
+      "applies": "always",
+      "measured": 0.987242,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "jerk_over_limit",
+      "op": "<=",
+      "value": 1.0,
+      "why": "the move stays inside the generator's jerk limit",
+      "applies": "always",
+      "measured": 1.0,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "velocity_over_limit",
+      "op": "<=",
+      "value": 1.0,
+      "why": "the move stays inside the datasheet speed",
+      "applies": "always",
+      "measured": 0.0380735,
+      "passed": true,
+      "note": ""
+     }
+    ],
+    "passed": false
+   },
+   {
+    "variant": "ff_zeroed",
+    "mutant": true,
+    "speed_fraction": 0.5,
+    "seed": 0,
+    "duration_s": 13.7662,
+    "feedforward": null,
+    "moves": [
+     {
+      "from_deg": 0.0,
+      "to_deg": 20.0,
+      "duration_s": 1.62863,
+      "peak_velocity_deg_s": 23.0254,
+      "tracking_p95_deg": 0.200031,
+      "tracking_max_deg": 0.205419,
+      "settle_error_deg": 0.204461,
+      "settle_speed_deg_s": 0.00129103
+     },
+     {
+      "from_deg": 20.0,
+      "to_deg": -20.0,
+      "duration_s": 2.05195,
+      "peak_velocity_deg_s": 36.5505,
+      "tracking_p95_deg": 0.198562,
+      "tracking_max_deg": 0.204136,
+      "settle_error_deg": 0.200367,
+      "settle_speed_deg_s": 0.00127722
+     },
+     {
+      "from_deg": -20.0,
+      "to_deg": 10.0,
+      "duration_s": 1.86432,
+      "peak_velocity_deg_s": 30.1715,
+      "tracking_p95_deg": 0.164898,
+      "tracking_max_deg": 0.200036,
+      "settle_error_deg": 0.145217,
+      "settle_speed_deg_s": 0.00127067
+     },
+     {
+      "from_deg": 10.0,
+      "to_deg": -10.0,
+      "duration_s": 1.62863,
+      "peak_velocity_deg_s": 23.0254,
+      "tracking_p95_deg": 0.141315,
+      "tracking_max_deg": 0.144893,
+      "settle_error_deg": 0.142582,
+      "settle_speed_deg_s": 0.0012927
+     },
+     {
+      "from_deg": -10.0,
+      "to_deg": 0.0,
+      "duration_s": 1.29265,
+      "peak_velocity_deg_s": 14.505,
+      "tracking_p95_deg": 0.130483,
+      "tracking_max_deg": 0.14225,
+      "settle_error_deg": 0.0855863,
+      "settle_speed_deg_s": 0.00127818
+     }
+    ],
+    "metrics": {
+     "tracking_p95_deg": 0.193402,
+     "tracking_max_deg": 0.205419,
+     "settle_error_deg": 0.204461,
+     "peak_torque_nm": 3.09002,
+     "feedforward_peak_nm": 0.0,
+     "saturation_share": 0.0,
+     "commanded_velocity_rad_s": 0.637927,
+     "commanded_acceleration_rad_s2": 0.957281,
+     "commanded_jerk_rad_s3": 4.84829,
+     "velocity_limit_rad_s": 16.7552,
+     "acceleration_limit_rad_s2": 0.969657,
+     "jerk_limit_rad_s3": 4.84829,
+     "torque_cap_nm": 4.0
+    },
+    "gates": [
+     {
+      "metric": "tracking_p95_deg",
+      "op": "<=",
+      "value": 0.075,
+      "why": "follows the move within 0.075 deg (p95)",
+      "applies": "always",
+      "measured": 0.193402,
+      "passed": false,
+      "note": ""
+     },
+     {
+      "metric": "settle_error_deg",
+      "op": "<=",
+      "value": 0.03,
+      "why": "lands on B, well inside the real board's 0.33 deg",
+      "applies": "always",
+      "measured": 0.204461,
+      "passed": false,
+      "note": ""
+     },
+     {
+      "metric": "saturation_share",
+      "op": "==",
+      "value": 0.0,
+      "why": "the board never clips at its 4.0 N.m cap",
+      "applies": "always",
+      "measured": 0.0,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "feedforward_over_cap",
+      "op": "<=",
+      "value": 1.0,
+      "why": "no feed-forward asks more than the cap",
+      "applies": "always",
+      "measured": 0.0,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "acceleration_over_limit",
+      "op": "<=",
+      "value": 1.0,
+      "why": "the move stays inside the generator's acceleration limit",
+      "applies": "always",
+      "measured": 0.987237,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "jerk_over_limit",
+      "op": "<=",
+      "value": 1.0,
+      "why": "the move stays inside the generator's jerk limit",
+      "applies": "always",
+      "measured": 1.0,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "velocity_over_limit",
+      "op": "<=",
+      "value": 1.0,
+      "why": "the move stays inside the datasheet speed",
+      "applies": "always",
+      "measured": 0.0380735,
+      "passed": true,
+      "note": ""
+     }
+    ],
+    "passed": false
+   },
+   {
+    "variant": "ff_zeroed",
+    "mutant": true,
+    "speed_fraction": 1.0,
+    "seed": 0,
+    "duration_s": 9.53309,
+    "feedforward": null,
+    "moves": [
+     {
+      "from_deg": 0.0,
+      "to_deg": 20.0,
+      "duration_s": 0.814317,
+      "peak_velocity_deg_s": 46.0483,
+      "tracking_p95_deg": 0.174709,
+      "tracking_max_deg": 0.186414,
+      "settle_error_deg": 0.185671,
+      "settle_speed_deg_s": 0.000989751
+     },
+     {
+      "from_deg": 20.0,
+      "to_deg": -20.0,
+      "duration_s": 1.02598,
+      "peak_velocity_deg_s": 73.0989,
+      "tracking_p95_deg": 0.177613,
+      "tracking_max_deg": 0.185416,
+      "settle_error_deg": 0.181297,
+      "settle_speed_deg_s": 0.000975916
+     },
+     {
+      "from_deg": -20.0,
+      "to_deg": 10.0,
+      "duration_s": 0.93216,
+      "peak_velocity_deg_s": 60.3431,
+      "tracking_p95_deg": 0.145632,
+      "tracking_max_deg": 0.181042,
+      "settle_error_deg": 0.126987,
+      "settle_speed_deg_s": 0.00100266
+     },
+     {
+      "from_deg": 10.0,
+      "to_deg": -10.0,
+      "duration_s": 0.814317,
+      "peak_velocity_deg_s": 46.0483,
+      "tracking_p95_deg": 0.122315,
+      "tracking_max_deg": 0.126728,
+      "settle_error_deg": 0.12375,
+      "settle_speed_deg_s": 0.000991334
+     },
+     {
+      "from_deg": -10.0,
+      "to_deg": 0.0,
+      "duration_s": 0.646324,
+      "peak_velocity_deg_s": 29.0084,
+      "tracking_p95_deg": 0.111512,
+      "tracking_max_deg": 0.123497,
+      "settle_error_deg": 0.0687802,
+      "settle_speed_deg_s": 0.00101028
+     }
+    ],
+    "metrics": {
+     "tracking_p95_deg": 0.161275,
+     "tracking_max_deg": 0.186414,
+     "settle_error_deg": 0.185671,
+     "peak_torque_nm": 2.91296,
+     "feedforward_peak_nm": 0.0,
+     "saturation_share": 0.0,
+     "commanded_velocity_rad_s": 1.27582,
+     "commanded_acceleration_rad_s2": 3.82911,
+     "commanded_jerk_rad_s3": 38.7863,
+     "velocity_limit_rad_s": 33.5103,
+     "acceleration_limit_rad_s2": 3.87863,
+     "jerk_limit_rad_s3": 38.7863,
+     "torque_cap_nm": 4.0
+    },
+    "gates": [
+     {
+      "metric": "tracking_p95_deg",
+      "op": "<=",
+      "value": 0.075,
+      "why": "follows the move within 0.075 deg (p95)",
+      "applies": "always",
+      "measured": 0.161275,
+      "passed": false,
+      "note": ""
+     },
+     {
+      "metric": "settle_error_deg",
+      "op": "<=",
+      "value": 0.03,
+      "why": "lands on B, well inside the real board's 0.33 deg",
+      "applies": "always",
+      "measured": 0.185671,
+      "passed": false,
+      "note": ""
+     },
+     {
+      "metric": "saturation_share",
+      "op": "==",
+      "value": 0.0,
+      "why": "the board never clips at its 4.0 N.m cap",
+      "applies": "always",
+      "measured": 0.0,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "feedforward_over_cap",
+      "op": "<=",
+      "value": 1.0,
+      "why": "no feed-forward asks more than the cap",
+      "applies": "always",
+      "measured": 0.0,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "acceleration_over_limit",
+      "op": "<=",
+      "value": 1.0,
+      "why": "the move stays inside the generator's acceleration limit",
+      "applies": "always",
+      "measured": 0.987233,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "jerk_over_limit",
+      "op": "<=",
+      "value": 1.0,
+      "why": "the move stays inside the generator's jerk limit",
+      "applies": "always",
+      "measured": 1.0,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "velocity_over_limit",
+      "op": "<=",
+      "value": 1.0,
+      "why": "the move stays inside the datasheet speed",
+      "applies": "always",
+      "measured": 0.0380724,
+      "passed": true,
+      "note": ""
+     }
+    ],
+    "passed": false
+   }
+  ]
+ },
+ "summary": {
+  "calibrated_passed": true,
+  "nominal_failed_at_top_speed": true,
+  "mutant_caught": true,
+  "calibrated_tracking_p95_deg_max": 0.0484069,
+  "calibrated_settle_error_deg_max": 0.00775977,
+  "nominal_tracking_p95_deg_top_speed": 0.120569,
+  "nominal_settle_error_deg_max": 0.0877736
+ }
+}
