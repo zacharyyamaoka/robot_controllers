@@ -1,7 +1,7 @@
 {
  "schema": "robot-controllers/bringup-1",
  "generated": {
-  "commit": "4aef007ad9a5",
+  "commit": "b6dd6daa535d",
   "dirty": true,
   "robot_msgs": "0.31.0 @ b2d96e88478c",
   "host": "bam-GPU",
@@ -433,7 +433,432 @@
    }
   ]
  },
+ "gravity_compensation": {
+  "controller": "gravity_compensation_controller",
+  "source": "gravity_compensation_controller_agent S007-report-residual @ b6bfb3d (ruler v2, dev split)",
+  "hand": {
+   "kh_nm_rad": 60.0,
+   "dh_nm_s_rad": 3.0,
+   "max_nm": 6.0
+  },
+  "rows": [
+   {
+    "case": "P01.exact.one",
+    "model": "exact",
+    "mutant": false,
+    "payload_kg": 0.0,
+    "seed": 51,
+    "duration_s": 6.5,
+    "metrics": {
+     "hold_drift_deg": 0.00332246,
+     "hold_drift_by_window_deg": [
+      7.79362e-05,
+      0.00332246
+     ],
+     "hand_effort_nm": 2.26775,
+     "peak_speed_rad_s": 0.0170813,
+     "ff_max_over_cap": 0.282005,
+     "follow_error_deg": 2.24609,
+     "guided_deg": 11.5711
+    },
+    "box_record": {
+     "hold_drift_deg": 0.00332298,
+     "hand_effort_nm": 2.26939,
+     "peak_speed_rad_s": 0.0170278
+    },
+    "gates": [
+     {
+      "metric": "hold_drift_deg",
+      "op": "<=",
+      "value": 0.5,
+      "why": "it stays where it is left, also under model error",
+      "applies": "always",
+      "measured": 0.00332246,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "peak_speed_rad_s",
+      "op": "<=",
+      "value": 0.5,
+      "why": "a released arm that falls or snaps back is not weightless",
+      "applies": "always",
+      "measured": 0.0170813,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "ff_max_over_cap",
+      "op": "<=",
+      "value": 1.0,
+      "why": "a feed-forward the board clips is not the model",
+      "applies": "always",
+      "measured": 0.282005,
+      "passed": true,
+      "note": ""
+     }
+    ],
+    "passed": true
+   },
+   {
+    "case": "P02.exact.two",
+    "model": "exact",
+    "mutant": false,
+    "payload_kg": 0.0,
+    "seed": 52,
+    "duration_s": 12.0,
+    "metrics": {
+     "hold_drift_deg": 0.003327,
+     "hold_drift_by_window_deg": [
+      9.14697e-05,
+      0.00320451,
+      0.003327
+     ],
+     "hand_effort_nm": 2.29464,
+     "peak_speed_rad_s": 0.0167812,
+     "ff_max_over_cap": 0.288186,
+     "follow_error_deg": 2.2549,
+     "guided_deg": 14.8005
+    },
+    "box_record": {
+     "hold_drift_deg": 0.00332778,
+     "hand_effort_nm": 2.29625,
+     "peak_speed_rad_s": 0.016698
+    },
+    "gates": [
+     {
+      "metric": "hold_drift_deg",
+      "op": "<=",
+      "value": 0.5,
+      "why": "it stays where it is left, also under model error",
+      "applies": "always",
+      "measured": 0.003327,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "peak_speed_rad_s",
+      "op": "<=",
+      "value": 0.5,
+      "why": "a released arm that falls or snaps back is not weightless",
+      "applies": "always",
+      "measured": 0.0167812,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "ff_max_over_cap",
+      "op": "<=",
+      "value": 1.0,
+      "why": "a feed-forward the board clips is not the model",
+      "applies": "always",
+      "measured": 0.288186,
+      "passed": true,
+      "note": ""
+     }
+    ],
+    "passed": true
+   },
+   {
+    "case": "P03.link_error.one",
+    "model": "link_error",
+    "mutant": false,
+    "payload_kg": 0.0,
+    "seed": 53,
+    "duration_s": 6.5,
+    "metrics": {
+     "hold_drift_deg": 0.00259806,
+     "hold_drift_by_window_deg": [
+      0.000178796,
+      0.00259806
+     ],
+     "hand_effort_nm": 2.42175,
+     "peak_speed_rad_s": 0.0134638,
+     "ff_max_over_cap": 0.342472,
+     "follow_error_deg": 1.90538,
+     "guided_deg": 27.838
+    },
+    "box_record": {
+     "hold_drift_deg": 0.00258791,
+     "hand_effort_nm": 2.42384,
+     "peak_speed_rad_s": 0.013638
+    },
+    "gates": [
+     {
+      "metric": "hold_drift_deg",
+      "op": "<=",
+      "value": 0.5,
+      "why": "it stays where it is left, also under model error",
+      "applies": "always",
+      "measured": 0.00259806,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "peak_speed_rad_s",
+      "op": "<=",
+      "value": 0.5,
+      "why": "a released arm that falls or snaps back is not weightless",
+      "applies": "always",
+      "measured": 0.0134638,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "ff_max_over_cap",
+      "op": "<=",
+      "value": 1.0,
+      "why": "a feed-forward the board clips is not the model",
+      "applies": "always",
+      "measured": 0.342472,
+      "passed": true,
+      "note": ""
+     }
+    ],
+    "passed": true
+   },
+   {
+    "case": "P04.link_error.two",
+    "model": "link_error",
+    "mutant": false,
+    "payload_kg": 0.0,
+    "seed": 54,
+    "duration_s": 12.0,
+    "metrics": {
+     "hold_drift_deg": 0.00210737,
+     "hold_drift_by_window_deg": [
+      0.0003137,
+      0.00210737,
+      0.00201606
+     ],
+     "hand_effort_nm": 2.84044,
+     "peak_speed_rad_s": 0.102956,
+     "ff_max_over_cap": 0.290997,
+     "follow_error_deg": 2.67883,
+     "guided_deg": 12.5042
+    },
+    "box_record": {
+     "hold_drift_deg": 0.00212024,
+     "hand_effort_nm": 2.84279,
+     "peak_speed_rad_s": 0.103086
+    },
+    "gates": [
+     {
+      "metric": "hold_drift_deg",
+      "op": "<=",
+      "value": 0.5,
+      "why": "it stays where it is left, also under model error",
+      "applies": "always",
+      "measured": 0.00210737,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "peak_speed_rad_s",
+      "op": "<=",
+      "value": 0.5,
+      "why": "a released arm that falls or snaps back is not weightless",
+      "applies": "always",
+      "measured": 0.102956,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "ff_max_over_cap",
+      "op": "<=",
+      "value": 1.0,
+      "why": "a feed-forward the board clips is not the model",
+      "applies": "always",
+      "measured": 0.290997,
+      "passed": true,
+      "note": ""
+     }
+    ],
+    "passed": true
+   },
+   {
+    "case": "P05.payload.one",
+    "model": "payload",
+    "mutant": false,
+    "payload_kg": 0.5,
+    "seed": 55,
+    "duration_s": 6.5,
+    "metrics": {
+     "hold_drift_deg": 0.00229328,
+     "hold_drift_by_window_deg": [
+      0.000506425,
+      0.00229328
+     ],
+     "hand_effort_nm": 4.17401,
+     "peak_speed_rad_s": 0.282435,
+     "ff_max_over_cap": 0.326466,
+     "follow_error_deg": 3.88408,
+     "guided_deg": 29.7246
+    },
+    "box_record": {
+     "hold_drift_deg": 0.0023029,
+     "hand_effort_nm": 4.1774,
+     "peak_speed_rad_s": 0.282634
+    },
+    "gates": [
+     {
+      "metric": "hold_drift_deg",
+      "op": "<=",
+      "value": 0.5,
+      "why": "it stays where it is left, also under model error",
+      "applies": "always",
+      "measured": 0.00229328,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "peak_speed_rad_s",
+      "op": "<=",
+      "value": 0.5,
+      "why": "a released arm that falls or snaps back is not weightless",
+      "applies": "always",
+      "measured": 0.282435,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "ff_max_over_cap",
+      "op": "<=",
+      "value": 1.0,
+      "why": "a feed-forward the board clips is not the model",
+      "applies": "always",
+      "measured": 0.326466,
+      "passed": true,
+      "note": ""
+     }
+    ],
+    "passed": true
+   },
+   {
+    "case": "P06.payload.two",
+    "model": "payload",
+    "mutant": false,
+    "payload_kg": 0.5,
+    "seed": 56,
+    "duration_s": 12.0,
+    "metrics": {
+     "hold_drift_deg": 0.00229068,
+     "hold_drift_by_window_deg": [
+      0.000899096,
+      0.00109955,
+      0.00229068
+     ],
+     "hand_effort_nm": 3.81552,
+     "peak_speed_rad_s": 0.283235,
+     "ff_max_over_cap": 0.326459,
+     "follow_error_deg": 3.89425,
+     "guided_deg": 13.2674
+    },
+    "box_record": {
+     "hold_drift_deg": 0.00230337,
+     "hand_effort_nm": 3.81938,
+     "peak_speed_rad_s": 0.283791
+    },
+    "gates": [
+     {
+      "metric": "hold_drift_deg",
+      "op": "<=",
+      "value": 0.5,
+      "why": "it stays where it is left, also under model error",
+      "applies": "always",
+      "measured": 0.00229068,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "peak_speed_rad_s",
+      "op": "<=",
+      "value": 0.5,
+      "why": "a released arm that falls or snaps back is not weightless",
+      "applies": "always",
+      "measured": 0.283235,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "ff_max_over_cap",
+      "op": "<=",
+      "value": 1.0,
+      "why": "a feed-forward the board clips is not the model",
+      "applies": "always",
+      "measured": 0.326459,
+      "passed": true,
+      "note": ""
+     }
+    ],
+    "passed": true
+   },
+   {
+    "case": "P05.payload.one",
+    "model": "payload",
+    "mutant": true,
+    "payload_kg": 0.5,
+    "seed": 55,
+    "duration_s": 6.5,
+    "metrics": {
+     "hold_drift_deg": 74.2338,
+     "hold_drift_by_window_deg": [
+      30.8234,
+      74.2338
+     ],
+     "hand_effort_nm": 2.48317,
+     "peak_speed_rad_s": 1.86138,
+     "ff_max_over_cap": 0.326466,
+     "follow_error_deg": 2.75191,
+     "guided_deg": 68.492
+    },
+    "box_record": {
+     "hold_drift_deg": 0.0023029,
+     "hand_effort_nm": 4.1774,
+     "peak_speed_rad_s": 0.282634
+    },
+    "gates": [
+     {
+      "metric": "hold_drift_deg",
+      "op": "<=",
+      "value": 0.5,
+      "why": "it stays where it is left, also under model error",
+      "applies": "always",
+      "measured": 74.2338,
+      "passed": false,
+      "note": ""
+     },
+     {
+      "metric": "peak_speed_rad_s",
+      "op": "<=",
+      "value": 0.5,
+      "why": "a released arm that falls or snaps back is not weightless",
+      "applies": "always",
+      "measured": 1.86138,
+      "passed": false,
+      "note": ""
+     },
+     {
+      "metric": "ff_max_over_cap",
+      "op": "<=",
+      "value": 1.0,
+      "why": "a feed-forward the board clips is not the model",
+      "applies": "always",
+      "measured": 0.326466,
+      "passed": true,
+      "note": ""
+     }
+    ],
+    "passed": false,
+    "variant": "no_spring"
+   }
+  ]
+ },
  "summary": {
+  "gravity_compensation_passed": true,
+  "gravity_compensation_mutant_caught": true,
+  "hold_drift_deg_max": 0.003327,
+  "hand_effort_nm_mean": 2.96902,
   "hold_passed": true,
   "hold_mutant_caught": true,
   "hold_error_deg_max": 0.0505805,
