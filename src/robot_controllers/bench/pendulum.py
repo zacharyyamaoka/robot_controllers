@@ -245,6 +245,58 @@ def pendulum_board_config() -> BoardConfig:
     )
 
 
+# ── bring-up: the datasheet torque cap and the hold gains (CONTRACT amendment 15, §15.2; additions only) ──────
+
+# WHY typed here and not read from robotparts: the core depends on numpy and robot_msgs only. Sources: robotparts
+# parts/jmc-60asm200-5-1024c (JMC selection list: rated 0.64 N·m, peak 1.3 N·m; torque coefficient 0.09 N·m/A),
+# parts/stepperonline-ad60-g10-d14 (ratio 10, efficiency 97 %, peak torque 18 N·m), parts/mjbots-moteus-r4-11
+# (peak phase current 100 A).
+MOTOR_RATED_TORQUE_NM = 0.64
+MOTOR_PEAK_TORQUE_NM = 1.3
+MOTOR_TORQUE_COEFFICIENT_NM_A = 0.09
+GEAR_RATIO = 10.0
+GEAR_EFFICIENCY = 0.97
+GEARBOX_PEAK_TORQUE_NM = 18.0
+BOARD_PEAK_CURRENT_A = 100.0
+# the hold's PD (N·m/rad, N·m·s/rad), sent with every command; `pendulum_hold_feedback` says why these numbers
+HOLD_STIFFNESS_NM_RAD = 700.0
+HOLD_DAMPING_NM_S_RAD = 17.2
+
+
+def pendulum_torque_cap_nm() -> float:
+    """The joint's torque cap from the datasheets (N·m at the output): motor peak × ratio × efficiency, unless
+    the gearbox's peak rating or the board's peak current × the torque coefficient × ratio is lower. Here the
+    motor binds: 1.3 × 10 × 0.97 = 12.61, under 18 and 90.
+
+    WHY (Zach, 2026-11-13: "use the torque limit of the motor data sheet... plus the gear box"): a hand-set cap
+    below the load makes the robot fail in ways that look like hardware problems. `PENDULUM_TRUTH.torque_cap_nm`
+    (12.6) is this number."""
+    motor = MOTOR_PEAK_TORQUE_NM * GEAR_RATIO * GEAR_EFFICIENCY
+    board = BOARD_PEAK_CURRENT_A * MOTOR_TORQUE_COEFFICIENT_NM_A * GEAR_RATIO
+    return min(motor, GEARBOX_PEAK_TORQUE_NM, board)
+
+
+def pendulum_rated_torque_nm() -> float:
+    """The torque the joint may hold continuously (N·m at the output): motor rated × ratio × efficiency = 6.21."""
+    return MOTOR_RATED_TORQUE_NM * GEAR_RATIO * GEAR_EFFICIENCY
+
+
+def pendulum_hold_feedback() -> Any:
+    """The PD a bring-up hold sends with every command: `PD(700, 17.2)` (N·m/rad, N·m·s/rad).
+
+    WHY 700 (Zach, 2026-11-13: no integrator; fix a steady error "with homing, FF or stiffness"): with dry
+    friction and no integrator the joint stops wherever the spring's torque falls inside the friction band, so
+    the steady error is about friction / stiffness. 2 × the identified Coulomb torque (0.612 N·m) over the 0.1°
+    gate is 701 N·m/rad. The flashed 63.7 N·m/rad (400 N·m/rev) leaves about 0.5°. The damping is critical on the
+    identified axis inertia, 2·√(700 × 0.1057) = 17.2.
+    WHY sent per command and not flashed (Zach, 2026-11-30: boards never limit performance): the board keeps its
+    configured gains for everything else; moteus takes kp and kd with each command.
+    Never run on hardware: 11 × the flashed stiffness is a twin result until the rig's owner tries it."""
+    from robot_controllers.models import PD
+
+    return PD(HOLD_STIFFNESS_NM_RAD, HOLD_DAMPING_NM_S_RAD)
+
+
 class PendulumPlant(ServoPlant):
     """The `pendulum` plant: the bare hinge in MuJoCo behind CAN 11's board model (the interface of
     `PlanarArmPlant`; no belt, no pushes, no payload). The hinge feels the board's torque × 1.04."""

@@ -14,6 +14,7 @@
                                 [--objective accuracy|impact|collision_detection|cost] [--bus datasheet|rig|ideal]
                                 [--bus-ms 1.25 2.5 ...] [--jitter-ms 0] [--gains 1] [--speed nominal] [--joints N]
                                 [--no-board-pd] [--no-per-tick-gains] [--no-ff-field] [--max-rate 1000] [--json]
+    robot-controllers bringup [--out PATH]
 """
 
 from __future__ import annotations
@@ -133,6 +134,12 @@ def main(argv: list[str] | None = None) -> int:
     rec.add_argument("--max-rate", type=float, default=1000.0, help="the fastest the driver may be commanded, Hz")
     rec.add_argument("--json", action="store_true")
 
+    bringup = sub.add_parser(
+        "bringup",
+        help="the pendulum bring-up checks (the hold rung, gravity compensation) -> results/bringup_pendulum/results.json",
+    )
+    bringup.add_argument("--out", help="write the ledger here instead")
+
     args, rest = parser.parse_known_args(argv)
     if args.command == "wandb":
         from robot_controllers.tracking.wandb_log import main as wandb_main
@@ -140,6 +147,8 @@ def main(argv: list[str] | None = None) -> int:
         return wandb_main(rest) or 0
     if rest:
         parser.error(f"unrecognized arguments: {' '.join(rest)}")
+    if args.command == "bringup":
+        return _bringup(args)
     if args.command == "calibrate":
         return _calibrate(args)
     if args.command == "touch":
@@ -426,3 +435,24 @@ def _recommend(args: argparse.Namespace) -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+def _bringup(args: argparse.Namespace) -> int:
+    """Run the pendulum bring-up checks (CONTRACT amendment 15) and write their ledger; exit 1 when one fails."""
+    import json
+
+    from robot_controllers.bench import bringup
+
+    path = bringup.write_bringup_ledger(args.out)
+    document = json.loads(path.read_text())
+    for row in document["hold"]["rows"]:
+        errors = ", ".join(f"{hold['angle_deg']:g}°: {hold['hold_error_deg']:.3f}°" for hold in row["holds"])
+        verdict = ("caught" if not row["passed"] else "NOT CAUGHT") if row["mutant"] else ("pass" if row["passed"] else "FAIL")
+        print(f"hold  {row['variant']:<12} {verdict:<10} {errors}")
+    for row in document.get("gravity_compensation", {}).get("rows", []):
+        verdict = ("caught" if not row["passed"] else "NOT CAUGHT") if row.get("mutant") else ("pass" if row["passed"] else "FAIL")
+        print(f"guide {row['case']:<20} {verdict:<10} drift {row['metrics']['hold_drift_deg']:.4f}°")
+    print(f"wrote {path}")
+    summary = document["summary"]
+    return 0 if all(value for key, value in summary.items() if isinstance(value, bool)) else 1
+

@@ -1,0 +1,443 @@
+{
+ "schema": "robot-controllers/bringup-1",
+ "generated": {
+  "commit": "4aef007ad9a5",
+  "dirty": true,
+  "robot_msgs": "0.31.0 @ b2d96e88478c",
+  "host": "bam-GPU",
+  "python": "3.14.6",
+  "mujoco": "3.11.0",
+  "date": "2026-12-10"
+ },
+ "plant": {
+  "name": "pendulum",
+  "torque_cap_nm": 12.61,
+  "rated_torque_nm": 6.208,
+  "hold_feedback": {
+   "kp_nm_rad": 700.0,
+   "kd_nm_s_rad": 17.2
+  },
+  "host": {
+   "rate_hz": 100.0,
+   "jitter_s": 0.0003
+  }
+ },
+ "hold": {
+  "rung": "B1.PendulumHold",
+  "angles_deg": [
+   0.0,
+   45.0,
+   90.0
+  ],
+  "hold_s": 2.0,
+  "move_s": 1.0,
+  "steady_s": 0.5,
+  "rows": [
+   {
+    "variant": "nominal",
+    "mutant": false,
+    "model_error": null,
+    "gravity_factor": 1.0,
+    "hold_feedforward": "gravity",
+    "move_feedforward": "rigid_body_coulomb",
+    "seed": 0,
+    "duration_s": 8.0,
+    "holds": [
+     {
+      "angle_deg": 0.0,
+      "start_s": 0.0,
+      "end_s": 2.0,
+      "hold_error_deg": 4.64537e-05,
+      "hold_error_signed_deg": 4.07096e-05,
+      "hold_speed_deg_s": 2.29886e-05,
+      "hold_torque_nm": 0.0405573
+     },
+     {
+      "angle_deg": 45.0,
+      "start_s": 3.0,
+      "end_s": 5.0,
+      "hold_error_deg": 0.045877,
+      "hold_error_signed_deg": -0.045728,
+      "hold_speed_deg_s": 0.000596056,
+      "hold_torque_nm": 3.50073
+     },
+     {
+      "angle_deg": 90.0,
+      "start_s": 6.0,
+      "end_s": 8.0,
+      "hold_error_deg": 0.0505805,
+      "hold_error_signed_deg": -0.0504325,
+      "hold_speed_deg_s": 0.000592199,
+      "hold_torque_nm": 4.72999
+     }
+    ],
+    "metrics": {
+     "hold_error_deg_max": 0.0505805,
+     "hold_torque_nm_max": 4.72999,
+     "peak_torque_nm": 5.94707,
+     "saturation_share": 0.0
+    },
+    "gates": [
+     {
+      "metric": "hold_error_deg@0",
+      "op": "<=",
+      "value": 0.1,
+      "why": "holds the pose in steady state with PD + gravity feed-forward, no integrator",
+      "applies": "always",
+      "measured": 4.64537e-05,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "hold_error_deg@45",
+      "op": "<=",
+      "value": 0.1,
+      "why": "holds the pose in steady state with PD + gravity feed-forward, no integrator",
+      "applies": "always",
+      "measured": 0.045877,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "hold_error_deg@90",
+      "op": "<=",
+      "value": 0.1,
+      "why": "holds the pose in steady state with PD + gravity feed-forward, no integrator",
+      "applies": "always",
+      "measured": 0.0505805,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "hold_torque_nm",
+      "op": "<=",
+      "value": 6.208,
+      "why": "a hold stays inside the motor's continuous rating",
+      "applies": "always",
+      "measured": 4.72999,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "saturation_share",
+      "op": "==",
+      "value": 0.0,
+      "why": "the run never clips at the torque cap",
+      "applies": "always",
+      "measured": 0.0,
+      "passed": true,
+      "note": ""
+     }
+    ],
+    "passed": true
+   },
+   {
+    "variant": "gravity+10%",
+    "mutant": false,
+    "model_error": {
+     "scale": 0.1,
+     "seed": 0
+    },
+    "gravity_factor": 1.1,
+    "hold_feedforward": "gravity",
+    "move_feedforward": "rigid_body_coulomb",
+    "seed": 0,
+    "duration_s": 8.0,
+    "holds": [
+     {
+      "angle_deg": 0.0,
+      "start_s": 0.0,
+      "end_s": 2.0,
+      "hold_error_deg": 5.66572e-05,
+      "hold_error_signed_deg": 4.96345e-05,
+      "hold_speed_deg_s": 2.81055e-05,
+      "hold_torque_nm": 0.0446835
+     },
+     {
+      "angle_deg": 45.0,
+      "start_s": 3.0,
+      "end_s": 5.0,
+      "hold_error_deg": 0.0198111,
+      "hold_error_signed_deg": -0.0196714,
+      "hold_speed_deg_s": 0.000559185,
+      "hold_torque_nm": 3.47237
+     },
+     {
+      "angle_deg": 90.0,
+      "start_s": 6.0,
+      "end_s": 8.0,
+      "hold_error_deg": 0.0149679,
+      "hold_error_signed_deg": -0.0148256,
+      "hold_speed_deg_s": 0.000569656,
+      "hold_torque_nm": 4.71181
+     }
+    ],
+    "metrics": {
+     "hold_error_deg_max": 0.0198111,
+     "hold_torque_nm_max": 4.71181,
+     "peak_torque_nm": 5.97071,
+     "saturation_share": 0.0
+    },
+    "gates": [
+     {
+      "metric": "hold_error_deg@0",
+      "op": "<=",
+      "value": 0.5,
+      "why": "holds the pose in steady state with the gravity term 10 % wrong",
+      "applies": "always",
+      "measured": 5.66572e-05,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "hold_error_deg@45",
+      "op": "<=",
+      "value": 0.5,
+      "why": "holds the pose in steady state with the gravity term 10 % wrong",
+      "applies": "always",
+      "measured": 0.0198111,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "hold_error_deg@90",
+      "op": "<=",
+      "value": 0.5,
+      "why": "holds the pose in steady state with the gravity term 10 % wrong",
+      "applies": "always",
+      "measured": 0.0149679,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "hold_torque_nm",
+      "op": "<=",
+      "value": 6.208,
+      "why": "a hold stays inside the motor's continuous rating",
+      "applies": "always",
+      "measured": 4.71181,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "saturation_share",
+      "op": "==",
+      "value": 0.0,
+      "why": "the run never clips at the torque cap",
+      "applies": "always",
+      "measured": 0.0,
+      "passed": true,
+      "note": ""
+     }
+    ],
+    "passed": true
+   },
+   {
+    "variant": "gravity-10%",
+    "mutant": false,
+    "model_error": {
+     "scale": 0.1,
+     "seed": 1
+    },
+    "gravity_factor": 0.9,
+    "hold_feedforward": "gravity",
+    "move_feedforward": "rigid_body_coulomb",
+    "seed": 0,
+    "duration_s": 8.0,
+    "holds": [
+     {
+      "angle_deg": 0.0,
+      "start_s": 0.0,
+      "end_s": 2.0,
+      "hold_error_deg": 3.62502e-05,
+      "hold_error_signed_deg": 3.17847e-05,
+      "hold_speed_deg_s": 1.78718e-05,
+      "hold_torque_nm": 0.0364312
+     },
+     {
+      "angle_deg": 45.0,
+      "start_s": 3.0,
+      "end_s": 5.0,
+      "hold_error_deg": 0.0638585,
+      "hold_error_signed_deg": -0.0637337,
+      "hold_speed_deg_s": 0.000499225,
+      "hold_torque_nm": 3.42172
+     },
+     {
+      "angle_deg": 90.0,
+      "start_s": 6.0,
+      "end_s": 8.0,
+      "hold_error_deg": 0.078591,
+      "hold_error_signed_deg": -0.0784623,
+      "hold_speed_deg_s": 0.000514862,
+      "hold_torque_nm": 4.66765
+     }
+    ],
+    "metrics": {
+     "hold_error_deg_max": 0.078591,
+     "hold_torque_nm_max": 4.66765,
+     "peak_torque_nm": 6.00566,
+     "saturation_share": 0.0
+    },
+    "gates": [
+     {
+      "metric": "hold_error_deg@0",
+      "op": "<=",
+      "value": 0.5,
+      "why": "holds the pose in steady state with the gravity term 10 % wrong",
+      "applies": "always",
+      "measured": 3.62502e-05,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "hold_error_deg@45",
+      "op": "<=",
+      "value": 0.5,
+      "why": "holds the pose in steady state with the gravity term 10 % wrong",
+      "applies": "always",
+      "measured": 0.0638585,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "hold_error_deg@90",
+      "op": "<=",
+      "value": 0.5,
+      "why": "holds the pose in steady state with the gravity term 10 % wrong",
+      "applies": "always",
+      "measured": 0.078591,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "hold_torque_nm",
+      "op": "<=",
+      "value": 6.208,
+      "why": "a hold stays inside the motor's continuous rating",
+      "applies": "always",
+      "measured": 4.66765,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "saturation_share",
+      "op": "==",
+      "value": 0.0,
+      "why": "the run never clips at the torque cap",
+      "applies": "always",
+      "measured": 0.0,
+      "passed": true,
+      "note": ""
+     }
+    ],
+    "passed": true
+   },
+   {
+    "variant": "ff_zeroed",
+    "mutant": true,
+    "model_error": null,
+    "gravity_factor": 1.0,
+    "hold_feedforward": null,
+    "move_feedforward": "rigid_body_coulomb",
+    "seed": 0,
+    "duration_s": 8.0,
+    "holds": [
+     {
+      "angle_deg": 0.0,
+      "start_s": 0.0,
+      "end_s": 2.0,
+      "hold_error_deg": 5.55809e-05,
+      "hold_error_signed_deg": -4.85396e-05,
+      "hold_speed_deg_s": 2.818e-05,
+      "hold_torque_nm": 0.000704258
+     },
+     {
+      "angle_deg": 45.0,
+      "start_s": 3.0,
+      "end_s": 5.0,
+      "hold_error_deg": 0.161744,
+      "hold_error_signed_deg": -0.161424,
+      "hold_speed_deg_s": 0.00130869,
+      "hold_torque_nm": 2.69712
+     },
+     {
+      "angle_deg": 90.0,
+      "start_s": 6.0,
+      "end_s": 8.0,
+      "hold_error_deg": 0.262834,
+      "hold_error_signed_deg": -0.262512,
+      "hold_speed_deg_s": 0.00131313,
+      "hold_torque_nm": 3.93197
+     }
+    ],
+    "metrics": {
+     "hold_error_deg_max": 0.262834,
+     "hold_torque_nm_max": 3.93197,
+     "peak_torque_nm": 5.96201,
+     "saturation_share": 0.0
+    },
+    "gates": [
+     {
+      "metric": "hold_error_deg@0",
+      "op": "<=",
+      "value": 0.1,
+      "why": "holds the pose in steady state with PD + gravity feed-forward, no integrator",
+      "applies": "always",
+      "measured": 5.55809e-05,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "hold_error_deg@45",
+      "op": "<=",
+      "value": 0.1,
+      "why": "holds the pose in steady state with PD + gravity feed-forward, no integrator",
+      "applies": "always",
+      "measured": 0.161744,
+      "passed": false,
+      "note": ""
+     },
+     {
+      "metric": "hold_error_deg@90",
+      "op": "<=",
+      "value": 0.1,
+      "why": "holds the pose in steady state with PD + gravity feed-forward, no integrator",
+      "applies": "always",
+      "measured": 0.262834,
+      "passed": false,
+      "note": ""
+     },
+     {
+      "metric": "hold_torque_nm",
+      "op": "<=",
+      "value": 6.208,
+      "why": "a hold stays inside the motor's continuous rating",
+      "applies": "always",
+      "measured": 3.93197,
+      "passed": true,
+      "note": ""
+     },
+     {
+      "metric": "saturation_share",
+      "op": "==",
+      "value": 0.0,
+      "why": "the run never clips at the torque cap",
+      "applies": "always",
+      "measured": 0.0,
+      "passed": true,
+      "note": ""
+     }
+    ],
+    "passed": false
+   }
+  ]
+ },
+ "summary": {
+  "hold_passed": true,
+  "hold_mutant_caught": true,
+  "hold_error_deg_max": 0.0505805,
+  "hold_error_deg_max_wrong_model": 0.078591,
+  "hold_error_deg_max_mutant": 0.262834
+ }
+}
