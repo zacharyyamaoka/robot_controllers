@@ -43,6 +43,8 @@ symbols = [
 type = "robot_msgs.sensor.JointState"
 symbols = [
   "robot_controllers.core.Controller.tick",
+  "robot_controllers.controllers.joint_hold.JointHoldController",
+  "robot_controllers.controllers.gravity_compensation.GravityCompensationController",
 ]
 
 [[consumes]]
@@ -99,6 +101,16 @@ symbols = [
 # Where this package's black boxes sit in a robot (the Black boxes page on robotsdk.dev). `place` is one of robot_sdk's
 # places (tools/sdk_graph/places.py there); `symbol` is the public module, class or function that is the box.
 # Checked against the code by the same `python -m tools.sdk_graph check`.
+
+[[boxes]]
+place = "mind.controllers"
+name = "Joint hold controller (PD + gravity feed-forward at a pose)"
+symbol = "robot_controllers.controllers.joint_hold.JointHoldController"
+
+[[boxes]]
+place = "mind.controllers"
+name = "Gravity compensation controller (stays where it is left)"
+symbol = "robot_controllers.controllers.gravity_compensation.GravityCompensationController"
 
 [[boxes]]
 place = "mind.controllers"

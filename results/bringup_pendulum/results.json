@@ -1,8 +1,8 @@
 {
  "schema": "robot-controllers/bringup-1",
  "generated": {
-  "commit": "b6dd6daa535d",
-  "dirty": true,
+  "commit": "879065f3de23",
+  "dirty": false,
   "robot_msgs": "0.31.0 @ b2d96e88478c",
   "host": "bam-GPU",
   "python": "3.14.6",
