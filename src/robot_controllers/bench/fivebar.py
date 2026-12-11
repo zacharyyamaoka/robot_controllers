@@ -189,8 +189,9 @@ def load_model(
     nominal: bool = False,
     model_error: ModelError | None = None,
     truth: FivebarTruth = FIVEBAR_TRUTH,
+    articulated_claw: bool = False,
 ) -> Any:
-    """A fresh MjModel of the vendored five-bar: the claw welded shut, the closure stiffened, the drives'
+    """A fresh MjModel of the vendored five-bar: the claw welded unless articulated_claw is set, the closure stiffened, the drives'
     truth.
 
     `nominal`: the controller's private copy, constraints disabled (mj_inverse must not fold the loop's own
@@ -200,7 +201,7 @@ def load_model(
     """
     import mujoco
 
-    spec = _model_spec(payload_kg=payload_kg, nominal=nominal, model_error=model_error, truth=truth)
+    spec = _model_spec(payload_kg=payload_kg, nominal=nominal, model_error=model_error, truth=truth, articulated_claw=articulated_claw)
     model = spec.compile()
     if nominal:
         model.opt.disableflags |= int(mujoco.mjtDisableBit.mjDSBL_CONSTRAINT)
@@ -213,6 +214,7 @@ def _model_spec(
     nominal: bool = False,
     model_error: ModelError | None = None,
     truth: FivebarTruth = FIVEBAR_TRUTH,
+    articulated_claw: bool = False,
 ) -> Any:
     """The MjSpec `load_model` compiles (amendment 9: the contact plant adds its geoms and pairs to it)."""
     import mujoco
@@ -220,7 +222,8 @@ def _model_spec(
     if model_error is not None and not nominal:
         raise ValueError("ModelError changes what the controller is told, never the plant")
     spec = mujoco.MjSpec.from_file(str(MODEL_PATH))
-    spec.delete(spec.joint(CLAW_JOINT))
+    if not articulated_claw:
+        spec.delete(spec.joint(CLAW_JOINT))
     for key in list(spec.keys):
         spec.delete(key)  # the 9-joint home keyframe no longer fits
     spec.option.timestep = truth.physics_dt_s
@@ -267,9 +270,9 @@ def _model_spec(
 
 
 @functools.lru_cache(maxsize=8)
-def _plant_model(payload_kg: float, truth: FivebarTruth) -> Any:
+def _plant_model(payload_kg: float, truth: FivebarTruth, articulated_claw: bool = False) -> Any:
     # models are immutable once built; MjData is per episode
-    return load_model(payload_kg=payload_kg, truth=truth)
+    return load_model(payload_kg=payload_kg, truth=truth, articulated_claw=articulated_claw)
 
 
 def _wrap(angle: float) -> float:
@@ -1045,7 +1048,7 @@ def _contact_model(
 
 class FivebarPlant(ServoPlant):
     """The `bam_fivebar` plant: the closed-chain bam_fb_v2 in MuJoCo behind one moteus board model per drive
-    (the interface of `PlanarArmPlant`; no pushes). It commands and logs the six drives only; `meta()` carries
+    (the interface of `PlanarArmPlant`; no pushes). The optional articulated claw adds its CAD hinge and seventh board; `meta()` carries
     the loop's largest gap over the episode.
 
     Amendment 9 (§9.3): `Scene(belt=True, belt_speed_m_s=0, contact_stiffness_n_m=K, contact_damping_n_s_m=B,
@@ -1060,18 +1063,32 @@ class FivebarPlant(ServoPlant):
     records_gear_and_depth = True
 
     def __init__(
-        self, *, board_config: BoardConfig | None = None, truth: FivebarTruth = FIVEBAR_TRUTH
+        self, *, board_config: BoardConfig | None = None, truth: FivebarTruth = FIVEBAR_TRUTH,
+        articulated_claw: bool = False,
     ) -> None:
         self.truth = truth
+        self.articulated_claw = articulated_claw
+        self.drive_hinges = MJCF_JOINTS
+        if articulated_claw:
+            # WHY caller-supplied: claw boards have run in both rotor and output frames on this arm.
+            if board_config is None:
+                raise ValueError("the articulated claw needs its deployment's seven output-frame board settings")
+            self.joint_names = FIVEBAR_JOINTS + ("claw",)
+            self.drive_hinges = MJCF_JOINTS + (CLAW_JOINT,)
         super().__init__(board_config or fivebar_board_config(), truth.physics_dt_s)
         self._gravity = FivebarFeedforward("gravity")
 
     @property
     def home_q(self) -> tuple[float, ...]:
-        return FIVEBAR_HOME_Q
+        return FIVEBAR_HOME_Q + ((0.0,) if self.articulated_claw else ())
 
     def tool_position(self, q: Any) -> np.ndarray:
         """The tool site (x, y, z) for drive angles `q`, (6,) -> (3,), (N, 6) -> (N, 3)."""
+        if self.articulated_claw:
+            q = np.asarray(q)
+            if q.shape[-1] != len(self.joint_names):
+                raise ValueError("expected seven drive angles including the claw")
+            q = q[..., :-1]
         return tool_position(q)
 
     def reset(
@@ -1108,8 +1125,10 @@ class FivebarPlant(ServoPlant):
         self._arm_geoms: frozenset[int] = frozenset()
         if contact is None:
             # WHY the old model untouched: free flight must stay what it was (amendment 9.3's digest)
-            model = _plant_model(float(scene.payload_kg), self.truth)
+            model = _plant_model(float(scene.payload_kg), self.truth, self.articulated_claw)
         else:
+            if self.articulated_claw:
+                raise ValueError("the contact fixture uses welded finger geometry")
             model, self.contact_calibration, arm_ids, _ = _contact_model(
                 float(scene.payload_kg),
                 self.truth,
@@ -1119,19 +1138,21 @@ class FivebarPlant(ServoPlant):
             )
             self._arm_geoms = frozenset(arm_ids)
         self._touched = False
-        self._armature = [float(v) for v in self.truth.armature_kg_m2]
         start_q = np.asarray(scene.start_q if scene.start_q is not None else self.home_q, dtype=float)
         if start_q.shape != (len(self.joint_names),):
             raise ValueError(f"start_q must be {len(self.joint_names)} drive angles, got {start_q}")
         # the scene's hard stops (Scene.stops) as joint-range limits on a private copy
         # (ServoPlant._stopped_model)
-        joint_ids = [model.joint(name).id for name in MJCF_JOINTS]
+        joint_ids = [model.joint(name).id for name in self.drive_hinges]
         self._model = model = self._stopped_model(model, scene, joint_ids, start_q)
         self._data = data = mujoco.MjData(model)
         self._chain = chain = _Chain(model)
-        self._act = chain.act
+        self._act = model.jnt_dofadr[joint_ids]
+        self._armature = model.dof_armature[self._act].tolist()
         self.start_q = tuple(float(v) for v in start_q)
-        data.qpos[:] = chain.close(start_q)
+        arm_q = start_q[:len(FIVEBAR_JOINTS)]
+        data.qpos[:] = chain.close(arm_q)
+        data.qpos[self._act] = start_q
         data.qvel[:] = 0.0
         mujoco.mj_forward(model, data)
         self._tool_site = model.site(TOOL_SITE).id
@@ -1141,7 +1162,9 @@ class FivebarPlant(ServoPlant):
         preroll_ticks = int(round(PREROLL_S / self._dt))
         self._first_k = -preroll_ticks
         self._k = self._first_k
-        hold = self._gravity(start_q, np.zeros_like(start_q), np.zeros_like(start_q))
+        hold = self._gravity(arm_q, np.zeros_like(arm_q), np.zeros_like(arm_q))
+        if self.articulated_claw:
+            hold = np.append(hold, data.qfrc_bias[self._act[-1]])
         self.boards.reset(self._first_k * self._dt, start_q, feedforward=hold)
         self._allocate(preroll_ticks + int(math.ceil(duration_s / self._dt)) + 8)
         self._last_sample_k: int | None = None
@@ -1154,12 +1177,11 @@ class FivebarPlant(ServoPlant):
         """Run physics and boards over every tick with k * dt < `until` (s)."""
         mujoco, model, data, boards = self._mujoco, self._model, self._data, self.boards
         dt, site, act = self._dt, self._tool_site, self._act
-        qpos, qvel, qfrc, site_xpos, efc_pos = (
+        qpos, qvel, qfrc, site_xpos = (
             data.qpos,
             data.qvel,
             data.qfrc_applied,
             data.site_xpos,
-            data.efc_pos,
         )
         act_list = act.tolist()
         stops = bool(self._stops)
@@ -1182,7 +1204,7 @@ class FivebarPlant(ServoPlant):
                 self._record_stops(k, t)
             # the equality rows come first in efc: the connect's 3 position errors at the step's state
             if data.ne:
-                gap = max(gap, float(np.linalg.norm(efc_pos[: data.ne])))
+                gap = max(gap, float(np.linalg.norm(data.efc_pos[: data.ne])))
             if k >= 0:
                 # amendment 9.3: the gear's share, tau - armature * (qd after the step - qd before) / dt
                 gear = self._gear_torque[k]
