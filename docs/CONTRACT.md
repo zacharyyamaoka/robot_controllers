@@ -1965,7 +1965,7 @@ neither controller accumulates an error.
 - **`pendulum_hold_feedback()`** = `PD(700, 17.2)` (N·m/rad, N·m·s/rad), sent with every command (moteus kp / kd per
   command), not flashed. WHY 700: with dry friction and no integrator a joint stops wherever the spring torque falls
   inside the friction band, so the steady error is about friction / stiffness; 2 × the identified Coulomb torque
-  (0.612 N·m) over the 0.1° gate is 701 N·m/rad. The flashed 63.7 N·m/rad (400 N·m/rev) leaves about 0.5°. Damping is
+  (0.612 N·m) over the 0.1° gate is 701 N·m/rad. The CAN 11 board's as-found gain is 127.3 N·m/rad (kp 800 per rev, config-write receipts; the older 63.7 / 400 per rev was stale after the 11-30 re-flash), which leaves about 0.25°. The real joint limit-cycles above about 254.6 N·m/rad (509 oscillates at 10 °/s, 700 limit-cycles); 254.6 is the kept quiet rung, and with gravity and friction feed-forward it holds within 0.06° worst. Damping is
   critical on the identified axis inertia: 2·√(700 × 0.1057). Never run on hardware: 11 × the flashed stiffness is a
   twin result until the rig's owner tries it.
 
