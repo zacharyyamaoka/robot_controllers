@@ -83,7 +83,9 @@ def test_the_plant_applies_the_torque_scale_and_logs_the_boards_torque():
     plant.reset(Scene(start_q=(1.2,)), duration_s=0.05)
     plant.advance(0.05)
     tau = plant.samples()["tau"][-1, 0]
-    assert tau == pytest.approx(pd.pendulum_feedforward("gravity")(np.array([1.2]), 0, 0)[0], abs=0.05)
+    # the feed-forward is physical N·m; the board holds it in its own torque, through the driver edge's kt belief
+    physical = pd.pendulum_feedforward("gravity")(np.array([1.2]), 0, 0)[0]
+    assert tau == pytest.approx(physical / pd.IDENTIFIED_KT_SCALE, abs=0.05)
     assert plant._data.qfrc_applied[0] == pytest.approx(pd.PENDULUM_TRUTH.torque_scale * tau, rel=1e-12)
     tip = plant.samples()["tool_pos"][-1]
     np.testing.assert_allclose(np.linalg.norm(tip), pd.TIP_LENGTH_M, atol=1e-12)
@@ -105,7 +107,7 @@ def test_model_error_scales_the_link_and_friction_and_the_mass_matrix_follows():
     expected = (
         link * m.gravity_nm * np.sin(q - m.gravity_bottom_rad)
         + link * m.inertia_kg_m2 * qdd
-        + error.friction_factor * (m.coulomb_nm * np.tanh(qd / m.band_rad_s) + m.viscous_nm_per_rad_s * qd)
+        + error.friction_factor * (m.coulomb_friction * np.tanh(qd / m.coulomb_band_rad_s) + m.viscous_friction * qd)
     )
     np.testing.assert_allclose(wrong(q, qd, qdd), expected, atol=1e-12)
     assert np.max(np.abs(wrong(q, qd, qdd) - exact(q, qd, qdd))) > 1e-3

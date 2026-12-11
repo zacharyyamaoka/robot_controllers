@@ -2434,6 +2434,7 @@ test = [
     { name = "mujoco" },
     { name = "pillow" },
     { name = "pytest" },
+    { name = "robot-models-lib" },
 ]
 tracking = [
     { name = "wandb" },
@@ -2451,6 +2452,7 @@ requires-dist = [
     { name = "pillow", marker = "extra == 'site'", specifier = ">=10" },
     { name = "pillow", marker = "extra == 'test'", specifier = ">=10" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=8" },
+    { name = "robot-models-lib", marker = "extra == 'test'", editable = "../robot_models" },
     { name = "robot-msgs", editable = "../robot_msgs" },
     { name = "wandb", marker = "extra == 'tracking'", specifier = "==0.31.0" },
     { name = "wandb-workspaces", marker = "extra == 'tracking'", specifier = "==0.4.13" },
@@ -2459,9 +2461,42 @@ requires-dist = [
 provides-extras = ["bench", "tracking", "site", "test"]
 
 [[package]]
+name = "robot-models-lib"
+version = "0.12.0"
+source = { editable = "../robot_models" }
+dependencies = [
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "robot-msgs" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "coal", marker = "extra == 'contact'", specifier = ">=3.0.2,<3.1" },
+    { name = "coal", marker = "extra == 'test'", specifier = "==3.0.2" },
+    { name = "mujoco", marker = "extra == 'mujoco'", specifier = ">=3.11" },
+    { name = "mujoco", marker = "extra == 'test'", specifier = ">=3.11" },
+    { name = "numpy", specifier = ">=1.26" },
+    { name = "pytest", marker = "extra == 'test'", specifier = ">=8" },
+    { name = "pyyaml", marker = "extra == 'test'", specifier = ">=6" },
+    { name = "robot-msgs", editable = "/home/bam/robot_msgs" },
+    { name = "trimesh", marker = "extra == 'contact'", specifier = ">=4.0" },
+    { name = "trimesh", marker = "extra == 'test'", specifier = ">=4.0" },
+]
+provides-extras = ["contact", "mujoco", "test"]
+
+[package.metadata.requires-dev]
+docs = [
+    { name = "mkdocs", specifier = ">=1.6,<2" },
+    { name = "mkdocs-material", specifier = ">=9.7,<10" },
+    { name = "mkdocs-panzoom-plugin", specifier = ">=0.5" },
+    { name = "mkdocs-redirects", specifier = ">=1.2,<1.2.3" },
+]
+
+[[package]]
 name = "robot-msgs"
-version = "0.3.1"
-source = { editable = "../robot_msgs" }
+version = "0.36.0"
+source = { editable = "/home/bam/robot_msgs" }
 dependencies = [
     { name = "dataclass-values" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
@@ -2476,6 +2511,7 @@ requires-dist = [
     { name = "matplotlib", marker = "extra == 'test'", specifier = ">=3.8" },
     { name = "matplotlib", marker = "extra == 'viz'", specifier = ">=3.8" },
     { name = "numpy", specifier = ">=1.26" },
+    { name = "opencv-python-headless", marker = "extra == 'test'", specifier = ">=4.8" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=8" },
     { name = "rerun-sdk", marker = "extra == 'rerun'", specifier = "==0.40.0" },
     { name = "rerun-sdk", marker = "extra == 'test'", specifier = "==0.40.0" },

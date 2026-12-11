@@ -22,12 +22,15 @@ Zach, 2026-11-20: "and then also the 1 dof pendulum sim and real".
   at the rotor through the 10:1 = 163840 per output rev. WHY not the ×2 the rig's runner sends on every
   command (kp_scale_cmd 2, pendulum_sim.py PD_FIELDS): `board_gains` means the board's configured gains; a
   layout that scales them says so (`gain_scale`, §5.3). The integrator (ki 16000, ilimit 0.5) is not modelled.
-- **Feed-forward** (`pendulum_feedforward(name, model_error)`, pure, closed form): arm_motion_bench's frozen
-  `pendulum_ff.FF_MODEL` (pendulum_ff.py:548), identified on the real rig, in board torque:
-  `rigid_body_coulomb` = 4.113478·sin(q − 0.252969) + 0.10572·qdd + 0.612227·tanh(qd / 0.05) + 0.081449·qd;
-  `rigid_body` without the Coulomb term; `gravity` the G term alone. So "the model exactly" (ModelError()) is
-  the rig's real model, 3-12 % off the twin's truth (G 4.25 and J 0.115 in board torque), as the real arm's
-  is.
+- **Feed-forward** (`pendulum_feedforward(name, model_error)`, pure, closed form), PHYSICAL output N·m in
+  robot_models' parameter names (`models.JointFeedforward`): arm_motion_bench's frozen `pendulum_ff.FF_MODEL`
+  (pendulum_ff.py:548), identified on the real rig in CAN 11's board torque (`IDENTIFIED_IN_BOARD_TORQUE`: G
+  4.113478, bottom 0.252969, J 0.10572, Coulomb 0.612227·tanh(qd / 0.05), viscous 0.081449), × the kt it was
+  identified under (`IDENTIFIED_KT_SCALE` 1.04): `rigid_body_coulomb` = 4.27802·sin(q − 0.252969) + 0.109949·qdd +
+  0.636716·tanh(qd / 0.05) + 0.084707·qd; `rigid_body` without the Coulomb term; `gravity` the G term alone. So
+  "the model exactly" (ModelError()) is the rig's real model, 3-8 % off the twin's truth (G 4.42, J 0.120), as the
+  real arm's is. The plant's `write` is the driver edge: it divides the feed-forward by its kt belief
+  (`to_board_torque`) so the board is told what it was told before; gains and caps stay board-native.
 - **ModelError**: the one link's G and J × its link factor (the identified J is the axis total; the rotor's ~2
   % rides along: nothing on the rig separates it), Coulomb and viscous × the friction factor.
 """
@@ -36,7 +39,7 @@ from __future__ import annotations
 
 import functools
 import math
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -46,7 +49,7 @@ from robot_controllers.bench.arms import ArmSpec, register
 from robot_controllers.bench.board import BoardConfig
 from robot_controllers.bench.plant import PREROLL_S, TIME_TOLERANCE_S, ServoPlant
 from robot_controllers.bench.types import HostTiming, Scene
-from robot_controllers.models import ModelError
+from robot_controllers.models import JointFeedforward, ModelError, to_board_torque
 
 ARM_NAME = "pendulum"
 MODEL_PATH = Path(__file__).resolve().parent / "models" / "pendulum_can11_bare.xml"
@@ -81,10 +84,20 @@ class PendulumTruth:
 PENDULUM_TRUTH = PendulumTruth()
 
 
+IDENTIFIED_KT_SCALE = 1.04
+"""Physical output N·m per CAN 11 board N·m when FF_MODEL was identified (the 2026-11-19 real sessions). The board
+reports and commands torque as kt × i_q with moteus' kt belief from its measured Kv (8.27 / 113.0 = 0.0732 N·m/A at
+the rotor, × 10 at the output; arm_motion_bench robots/pendulum.py:129); the twin of record can11-r18a found the hinge
+feels 1.04 × that (pendulum_sim.py:86 TWIN_TORQUE_SCALE), so the true kt is ≈ 0.761 N·m/A at the output. Used twice:
+once to convert the board-torque identification into physical N·m (FF_MODEL), and as the plant's default driver-edge
+belief (`PendulumPlant(kt_scale=...)`), so the board is told exactly what it was told before the conversion."""
+
+
 @dataclass(frozen=True)
-class PendulumModel:
-    """The identified feed-forward, board torque: arm_motion_bench baselines/pendulum_ff.py:548 FF_MODEL,
-    frozen there from the 2026-11-19 real sessions (`identify`), copied value for value."""
+class BoardTorqueIdentification:
+    """The identified feed-forward AS IDENTIFIED, in CAN 11's BOARD torque: arm_motion_bench
+    baselines/pendulum_ff.py:548 FF_MODEL, frozen there from the 2026-11-19 real sessions (`identify`), copied value
+    for value. Provenance only: every model here runs on `physical(IDENTIFIED_KT_SCALE)`."""
 
     gravity_nm: float = 4.113478
     gravity_bottom_rad: float = 0.252969
@@ -93,23 +106,37 @@ class PendulumModel:
     band_rad_s: float = 0.05
     viscous_nm_per_rad_s: float = 0.081449
 
-    def scaled(self, model_error: ModelError | None) -> PendulumModel:
-        """This model `model_error` away: G, J × the link factor; Coulomb, viscous × the friction factor."""
-        if model_error is None or model_error.is_nominal:
-            return self
-        link = float(model_error.link_factors(1)[0])
-        friction = float(model_error.friction_factor)
-        return PendulumModel(
-            gravity_nm=self.gravity_nm * link,
+    def physical(self, kt_scale: float) -> JointFeedforward:
+        """These terms in physical output N·m (each torque term × `kt_scale`), in robot_models' parameter names."""
+        return JointFeedforward(
+            inertia_kg_m2=self.inertia_kg_m2 * kt_scale,
+            gravity_nm=self.gravity_nm * kt_scale,
             gravity_bottom_rad=self.gravity_bottom_rad,
-            inertia_kg_m2=self.inertia_kg_m2 * link,
-            coulomb_nm=self.coulomb_nm * friction,
-            band_rad_s=self.band_rad_s,
-            viscous_nm_per_rad_s=self.viscous_nm_per_rad_s * friction,
+            coulomb_friction=self.coulomb_nm * kt_scale,
+            viscous_friction=self.viscous_nm_per_rad_s * kt_scale,
+            coulomb_band_rad_s=self.band_rad_s,
         )
 
 
-FF_MODEL = PendulumModel()
+IDENTIFIED_IN_BOARD_TORQUE = BoardTorqueIdentification()
+FF_MODEL: JointFeedforward = IDENTIFIED_IN_BOARD_TORQUE.physical(IDENTIFIED_KT_SCALE)
+"""The identified pendulum, physical output N·m: G 4.278 N·m, bottom 0.2530 rad, J 0.1099 kg·m², Coulomb 0.6367 N·m
+(tanh band 0.05 rad/s), viscous 0.08471 N·m·s/rad."""
+
+
+def scaled_model(model: JointFeedforward, model_error: ModelError | None) -> JointFeedforward:
+    """`model` `model_error` away: G, J × the link factor; Coulomb, viscous × the friction factor."""
+    if model_error is None or model_error.is_nominal:
+        return model
+    link = float(model_error.link_factors(1)[0])
+    friction = float(model_error.friction_factor)
+    return replace(
+        model,
+        gravity_nm=model.gravity_nm * link,
+        inertia_kg_m2=model.inertia_kg_m2 * link,
+        coulomb_friction=model.coulomb_friction * friction,
+        viscous_friction=model.viscous_friction * friction,
+    )
 
 
 def _nominal(model_error: ModelError | None) -> ModelError | None:
@@ -117,7 +144,7 @@ def _nominal(model_error: ModelError | None) -> ModelError | None:
 
 
 class PendulumFeedforward:
-    """`ff(q, qd, qdd) -> tau` (board N·m): (1,) -> (1,), (N, 1) -> (N, 1). Pure, closed form."""
+    """`ff(q, qd, qdd) -> tau` (physical output N·m): (1,) -> (1,), (N, 1) -> (N, 1). Pure, closed form."""
 
     __slots__ = ("name", "model_error", "_model")
 
@@ -126,19 +153,15 @@ class PendulumFeedforward:
             raise ValueError(f"unknown pendulum feed-forward {name!r}; known: {FEEDFORWARD_NAMES}")
         self.name = name
         self.model_error = _nominal(model_error)
-        self._model = FF_MODEL.scaled(self.model_error)
+        model = scaled_model(FF_MODEL, self.model_error)
+        if name == "gravity":
+            model = replace(model, inertia_kg_m2=0.0, coulomb_friction=0.0, viscous_friction=0.0)
+        elif name == "rigid_body":
+            model = replace(model, coulomb_friction=0.0)
+        self._model = model
 
     def __call__(self, q: Any, qd: Any, qdd: Any) -> np.ndarray:
-        model = self._model
-        q = np.asarray(q, dtype=np.float64)
-        tau = model.gravity_nm * np.sin(q - model.gravity_bottom_rad)
-        if self.name == "gravity":
-            return tau
-        qd = np.asarray(qd, dtype=np.float64)
-        tau = tau + model.inertia_kg_m2 * np.asarray(qdd, dtype=np.float64) + model.viscous_nm_per_rad_s * qd
-        if self.name == "rigid_body_coulomb":
-            tau = tau + model.coulomb_nm * np.tanh(qd / model.band_rad_s)
-        return tau
+        return self._model(q, qd, qdd)
 
     def __getstate__(self) -> dict[str, Any]:
         return {"name": self.name, "model_error": self.model_error}
@@ -167,7 +190,7 @@ class PendulumMassMatrix:
 
     def __init__(self, model_error: ModelError | None = None) -> None:
         self.model_error = _nominal(model_error)
-        self._inertia = FF_MODEL.scaled(self.model_error).inertia_kg_m2
+        self._inertia = scaled_model(FF_MODEL, self.model_error).inertia_kg_m2
 
     def __call__(self, q: Any) -> np.ndarray:
         q = np.asarray(q, dtype=np.float64)
@@ -333,17 +356,36 @@ def pendulum_hold_feedback() -> Any:
 
 class PendulumPlant(ServoPlant):
     """The `pendulum` plant: the bare hinge in MuJoCo behind CAN 11's board model (the interface of
-    `PlanarArmPlant`; no belt, no pushes, no payload). The hinge feels the board's torque × 1.04."""
+    `PlanarArmPlant`; no belt, no pushes, no payload). The hinge feels the board's torque × 1.04 (the truth).
+
+    Commands arrive in physical output N·m (every feed-forward speaks it) and `write` is the driver edge: it
+    converts them to the board's torque with the driver's kt belief `kt_scale` (physical N·m per board N·m,
+    `to_board_torque`); the board, its configured gains and cap, and the recorded `tau` / `tau_ff` stay in board
+    torque, as moteus' own registers do. The default belief is IDENTIFIED_KT_SCALE (the calibrated driver); a
+    driver that believes the board (`kt_scale=1.0`) under-delivers by the truth's 1.04."""
 
     name = ARM_NAME
     joint_names: tuple[str, ...] = PENDULUM_JOINTS
 
     def __init__(
-        self, *, board_config: BoardConfig | None = None, truth: PendulumTruth = PENDULUM_TRUTH
+        self,
+        *,
+        board_config: BoardConfig | None = None,
+        truth: PendulumTruth = PENDULUM_TRUTH,
+        kt_scale: float = IDENTIFIED_KT_SCALE,
     ) -> None:
         self.truth = truth
+        self.kt_scale = float(kt_scale)
         super().__init__(board_config or pendulum_board_config(), truth.physics_dt_s)
         self._gravity = PendulumFeedforward("gravity")
+
+    def write(self, command: Any, defines: Any = None) -> Any:
+        """The driver edge: `command` (physical output N·m) to board torque with `kt_scale`, then onto the bus."""
+        return super().write(to_board_torque(command, self.kt_scale), defines)
+
+    def _board_hold(self, start_q: np.ndarray) -> np.ndarray:
+        """The pre-roll's hold feed-forward, in board torque: the identified gravity through the driver edge."""
+        return self._gravity(start_q, np.zeros(1), np.zeros(1)) / self.kt_scale
 
     @property
     def home_q(self) -> tuple[float, ...]:
@@ -391,8 +433,7 @@ class PendulumPlant(ServoPlant):
         preroll_ticks = int(round(PREROLL_S / self._dt))
         self._first_k = -preroll_ticks
         self._k = self._first_k
-        hold = self._gravity(start_q, np.zeros(1), np.zeros(1))
-        self.boards.reset(self._first_k * self._dt, start_q, feedforward=hold)
+        self.boards.reset(self._first_k * self._dt, start_q, feedforward=self._board_hold(start_q))
         self._allocate(preroll_ticks + int(math.ceil(duration_s / self._dt)) + 8)
         self._last_sample_k: int | None = None
         self._seq = 0
@@ -450,6 +491,7 @@ class PendulumPlant(ServoPlant):
             "start_q": list(self.start_q),
             "board": asdict(self.board_config),
             "truth": asdict(self.truth),
+            "driver_kt_scale": self.kt_scale,
             "model": MODEL_PATH.name,
             "tool": f"the tip, {TIP_LENGTH_M} m out",
         }

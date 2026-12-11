@@ -413,8 +413,7 @@ class GuidedPendulumPlant(PendulumPlant):
         preroll_ticks = int(round(PREROLL_S / self._dt))
         self._first_k = -preroll_ticks
         self._k = self._first_k
-        hold = self._gravity(start_q, np.zeros(1), np.zeros(1))
-        self.boards.reset(self._first_k * self._dt, start_q, feedforward=hold)
+        self.boards.reset(self._first_k * self._dt, start_q, feedforward=self._board_hold(start_q))
         self._allocate(preroll_ticks + int(math.ceil(duration_s / self._dt)) + 8)
         self._last_sample_k = None
         self._seq = 0
@@ -523,7 +522,8 @@ def run_pendulum_guide(
 
     def record(command: Any) -> None:
         ff = command.feedforward_effort
-        sent_feedforward.append(0.0 if ff is None else float(np.max(np.abs(ff))))
+        # in board torque, as the cap: the physical feed-forward through the plant's driver edge
+        sent_feedforward.append(0.0 if ff is None else float(np.max(np.abs(ff))) / plant.kt_scale)
 
     _host_loop(plant, duration, case.seed, lambda wake: controller, record)
 

@@ -109,7 +109,11 @@ def test_pendulum_feedforward_is_arm_motion_benchs_frozen_ff_model():
         pytest.skip("arm_motion_bench is not on this machine")
     from robot_controllers.bench.arms import arm
 
-    m = _pendulum_ff_model()
+    from robot_controllers.bench.pendulum import IDENTIFIED_KT_SCALE
+
+    # arm_motion_bench froze FF_MODEL in CAN 11's board torque; ours is the same model in physical N·m
+    m = {k: (v * IDENTIFIED_KT_SCALE if k not in ("ff_gravity_bottom_rad", "ff_band_rad_s") and isinstance(v, float) else v)
+         for k, v in _pendulum_ff_model().items()}
     full = arm("pendulum").feedforward("rigid_body_coulomb", None)
     rigid = arm("pendulum").feedforward("rigid_body", None)
     gravity = arm("pendulum").feedforward("gravity", None)

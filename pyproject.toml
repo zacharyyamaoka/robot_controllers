@@ -30,7 +30,9 @@ dependencies = ["numpy>=1.26", "robot-msgs>=0.20.0"]
 bench = ["mujoco==3.11.0"]
 tracking = ["wandb==0.31.0", "wandb-workspaces==0.4.13", "weave==0.54.1"]
 site = ["matplotlib>=3.8", "pillow>=10"]
-test = ["pytest>=8", "mujoco==3.11.0", "matplotlib>=3.8", "pillow>=10"]
+# WHY robot-models-lib in test only: the datasheet-vs-identified feed-forward check builds a feed-forward from a bound
+# robot_models servo rung (an oracle, never a runtime dependency of the core).
+test = ["pytest>=8", "mujoco==3.11.0", "matplotlib>=3.8", "pillow>=10", "robot-models-lib"]
 
 [project.urls]
 Homepage = "https://github.com/zacharyyamaoka/robot_controllers"
@@ -43,6 +45,7 @@ robot-controllers = "robot_controllers.bench.cli:main"
 # WHY a path source: the controller seam (ServoState/ServoCommand, JointCommandSequence) lands on robot_msgs main
 # before each PyPI release; the bench must see the same types the rig code uses.
 robot-msgs = { path = "../robot_msgs", editable = true }
+robot-models-lib = { path = "../robot_models", editable = true }
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/robot_controllers"]

@@ -289,7 +289,14 @@ which layout?" is a sweep, not a new controller per answer.
 ### 3.1 The pure-function types (`src/robot_controllers/models.py`, contract)
 
 - **`FeedforwardModel`**: `ff(q, qd, qdd) -> tau`. numpy float arrays in the trajectory's joint order, SI (rad, rad/s,
-  rad/s², N·m). Shape `(n,)` → `(n,)`, and `(N, n)` → `(N, n)` (plan-time evaluation calls it once on every sample).
+  rad/s², N·m), the torque PHYSICAL at the output shaft, never a board's torque (amendment 2026-12-11: Zach, "yes that
+  needs to be updated"). One joint's model in robot_models' parameters is `JointFeedforward(inertia_kg_m2, gravity_nm,
+  gravity_bottom_rad, coulomb_friction, viscous_friction, coulomb_band_rad_s)` (`from_servo_joint(ServoJoint)`); a
+  bound robot_models servo rung fills the slot directly with `servo_feedforward(rung, gravity_nm=,
+  gravity_bottom_rad=, load_inertia_kg_m2=)` (its inertia + the load's, gravity, and the rung's own `predict(q̇)`).
+  The board's kt belief lives at the driver edge, explicit: `to_board_torque(command, kt_scale)` divides the
+  command's `feedforward_effort` by `kt_scale` (physical N·m per board N·m); stiffness, damping and max_effort pass
+  unchanged (`BOARD_NATIVE_FIELDS`: every gain and cap here is still a board-configured number). Shape `(n,)` → `(n,)`, and `(N, n)` → `(N, n)` (plan-time evaluation calls it once on every sample).
   **Pure:** no state, no clock, no I/O, no randomness; equal inputs give equal outputs and the inputs are never written.
 - **`FeedbackModel`**: `fb(q_ref, qd_ref, q, qd) -> tau`, the same conventions. Pure as above (no integrator state: an
   integral is a later amendment with its own `integral_share_pct`). A feedback a servo board can close also has
@@ -849,8 +856,12 @@ Sources (read them; copy constants, cite file:line in WHY comments):
 - **`pendulum`** (`bench/pendulum.py`, its MJCF from `bam_rack_twin/twin.py` `bare_hinge_xml`): one joint `can11`,
   board frame, the twin's truth (`arm_motion_bench/baselines/pendulum_sim.py` ~84–89: G 4.42266, bottom 0.2578, J 0.12011,
   Coulomb 1.12, viscous 0.0874, torque scale 1.04), cap 12.6 N·m, board kp 400 / kd 8 (deployment record), encoder 14-bit
-  through 10:1. Feed-forward: `pendulum_ff.FF_MODEL` (G 4.113, bottom 0.253, J 0.1057, Coulomb 0.612·tanh(qd/0.05),
-  viscous 0.0814) as `rigid_body_coulomb`; `rigid_body` without the Coulomb term; `gravity` the G term alone.
+  through 10:1. Feed-forward (physical N·m): `pendulum_ff.FF_MODEL`, identified in board torque (G 4.113, bottom 0.253,
+  J 0.1057, Coulomb 0.612·tanh(qd/0.05), viscous 0.0814; kept as `IDENTIFIED_IN_BOARD_TORQUE`) × the kt scale it was
+  identified under, `IDENTIFIED_KT_SCALE` 1.04 (moteus' kt belief 8.27/Kv 113 = 0.0732 N·m/A at the rotor; the true
+  kt ≈ 0.761 N·m/A at the output) = G 4.278, J 0.1099, Coulomb 0.637, viscous 0.0847, as `rigid_body_coulomb`;
+  `rigid_body` without the Coulomb term; `gravity` the G term alone. `PendulumPlant(kt_scale=1.04)` is the driver
+  edge: `write` sends the feed-forward ÷ kt_scale, so the board sees exactly the numbers it saw before.
 - **Targets** for both are copies of arm_motion_bench's frozen tapes (the BAM FB workspace v2 `dev000` path; the pendulum
   v2 task the real showcase ran), resampled onto the bench's grid, so a real log of the same tape compares one to one.
 - Both register through `ARM_MODULES` (lane B1 adds its two entries; nothing else in the registry changes).
@@ -2058,8 +2069,10 @@ joint's true angle on the twin; degrees wherever a person reads an angle.
   `<hardware folder>/calibration/`, reads it back with `read_state` and returns `UnitState.params(nominal)`; a record
   the reader refuses raises ValueError. sim2real is test-only: imported from an installed package, else from commit
   `130af5b` of `$SIM2REAL_REPO` via `git archive`; importing either module never imports it.
-- `ParamsFeedforward.from_params(params)`: board torque = [m·r·g·sin(q − zero) + (link + armature)·q̈ + viscous·q̇ +
-  Coulomb·tanh(q̇ / 0.002)] / kt_scale. WHY the 0.002 rad/s band (not FF_MODEL's 0.05): the term runs on the plan's
+- `ParamsFeedforward.from_params(params)`: physical torque = m·r·g·sin(q − zero) + (link + armature)·q̈ + viscous·q̇ +
+  Coulomb·tanh(q̇ / 0.002); `kt_scale` is not a model term but the driver edge's belief (`run_a_to_b` builds
+  `PendulumPlant(kt_scale=<the set's kt_scale>)`; the mutant 1.0), and the ledger's `feedforward_peak_nm` is the
+  board torque sent (÷ kt_scale), compared with the board's cap. WHY the 0.002 rad/s band (not FF_MODEL's 0.05): the term runs on the plan's
   velocity, and a wide band fades it at the ends of slow moves, so the joint sticks short by friction / stiffness.
 
 ### 16.2 The cap, the limits and the moves

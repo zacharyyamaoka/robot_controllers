@@ -81,9 +81,11 @@ def test_the_hold_feedback_is_a_plain_pd_sized_from_friction_over_the_gate():
     feedback = pd.pendulum_hold_feedback()
     assert isinstance(feedback, PD)
     assert feedback.kp_nm_rad == 700.0
-    assert feedback.kd_nm_s_rad == pytest.approx(2.0 * math.sqrt(700.0 * pd.FF_MODEL.inertia_kg_m2), abs=0.05)
+    # WHY the board-torque identification: these are board gains (board N·m per rad), sized in the board's units
+    board = pd.IDENTIFIED_IN_BOARD_TORQUE
+    assert feedback.kd_nm_s_rad == pytest.approx(2.0 * math.sqrt(700.0 * board.inertia_kg_m2), abs=0.05)
     # 2 x the identified Coulomb torque over the 0.1 degree gate, rounded to the nearest 100
-    assert 2.0 * pd.FF_MODEL.coulomb_nm / math.radians(NOMINAL_LIMIT_DEG) == pytest.approx(700.0, abs=5.0)
+    assert 2.0 * board.coulomb_nm / math.radians(NOMINAL_LIMIT_DEG) == pytest.approx(700.0, abs=5.0)
 
 
 # ── the controller: PD + feed-forward, nothing else ─────────────────────────────────────────────────────────

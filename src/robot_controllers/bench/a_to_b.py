@@ -17,8 +17,10 @@ sim2real `CalibrationRecord`, applied by its own `apply`). Same moves, same PD, 
   needs that the vocabulary does not name: `link_inertia` (kg·m², the link about the axis) and `gravity_zero_angle`
   (rad, board frame: where gravity pulls no torque). WHY plain pairs: that is what `UnitState.params(nominal)` and
   `apply(nominal, record)` return, so this module never imports sim2real (it is a test-only dependency).
-- **The feed-forward** (`ParamsFeedforward`, board torque): [m·r·g·sin(q − zero) + (link + armature)·q̈ + viscous·q̇ +
-  Coulomb·tanh(q̇ / 0.05)] / kt_scale. The hold after each move sends its static part, the gravity term.
+- **The feed-forward** (`ParamsFeedforward`, physical output N·m): m·r·g·sin(q − zero) + (link + armature)·q̈ +
+  viscous·q̇ + Coulomb·tanh(q̇ / 0.05). The hold after each move sends its static part, the gravity term. `kt_scale`
+  is not in the model: it is the driver edge's belief (`PendulumPlant(kt_scale=...)`, `to_board_torque`), the set's
+  own value (calibrated 1.04, nominal 1.0; the mutant sends no feed-forward, 1.0).
 - **The cap.** 4.0 N·m (`A_TO_B_TORQUE_CAP_NM`): the cap CAN 11 ran under when this rung was built (v0.2), not the
   datasheet's 12.61. Since 2026-12-10 the real joint's cap is the datasheet value
   (`pendulum.BOARD_CONFIGURED_TORQUE_CAP_NM`, 12.416), so 4.0 here is this rung's own planning cap and no longer a
@@ -146,14 +148,15 @@ def twin_truth_values() -> dict[str, float]:
 
 @dataclass(frozen=True)
 class ParamsFeedforward:
-    """`ff(q, qd, qdd) -> tau` in BOARD torque from one parameter set: (1,) -> (1,), (N, 1) -> (N, 1). Pure."""
+    """`ff(q, qd, qdd) -> tau` in physical output N·m from one parameter set: (1,) -> (1,), (N, 1) -> (N, 1). Pure.
+    `kt_scale` rides along for the driver edge (physical per board N·m); the model never applies it."""
 
     gravity_nm: float  # m·r·g, the torque at horizontal (joint side)
     gravity_zero_rad: float
     inertia_kg_m2: float  # link + armature
     coulomb_nm: float
     viscous_nm_s_rad: float
-    kt_scale: float  # joint torque per board torque
+    kt_scale: float  # joint torque per board torque: the driver edge's belief, not a model term
 
     @classmethod
     def from_params(cls, params: dict[str, float]) -> ParamsFeedforward:
@@ -176,7 +179,7 @@ class ParamsFeedforward:
             + self.viscous_nm_s_rad * qd
             + self.coulomb_nm * np.tanh(qd / COULOMB_BAND_RAD_S)
         )
-        return joint / self.kt_scale
+        return joint
 
 
 @dataclass(frozen=True)
@@ -332,10 +335,13 @@ def run_a_to_b(
     commanded_ff: list[float] = []
 
     def on_command(command: Any) -> None:
-        if command.feedforward_effort is not None:
-            commanded_ff.append(float(np.max(np.abs(command.feedforward_effort))))
+        if command.feedforward_effort is not None:  # in board torque, as the cap: what the driver edge sends
+            commanded_ff.append(float(np.max(np.abs(command.feedforward_effort))) / (1.0 if model is None else model.kt_scale))
 
-    plant = PendulumPlant(board_config=replace(pendulum_board_config(), torque_cap_nm=(A_TO_B_TORQUE_CAP_NM,)))
+    plant = PendulumPlant(
+        board_config=replace(pendulum_board_config(), torque_cap_nm=(A_TO_B_TORQUE_CAP_NM,)),
+        kt_scale=1.0 if model is None else model.kt_scale,
+    )
     plant.reset(Scene(start_q=(_pose(TOUR_DEG[0]),)), seed, timing=HOST_TIMING, duration_s=duration)
     _host_loop(plant, duration, seed, controller_at, on_command)
 

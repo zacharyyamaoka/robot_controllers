@@ -27,7 +27,10 @@ from typing import Any, Literal, Protocol, runtime_checkable
 import numpy as np
 
 FeedforwardModel = Callable[[np.ndarray, np.ndarray, np.ndarray], np.ndarray]
-"""`ff(q, qd, qdd) -> tau`: the torque that makes the arm follow (q, qd, qdd), from a model of it."""
+"""`ff(q, qd, qdd) -> tau`: the torque that makes the arm follow (q, qd, qdd), from a model of it, in PHYSICAL
+output-shaft N·m. Never a board's torque: what a board is told (its torque or current through its kt belief) is
+converted at the driver edge (`to_board_torque`), so a feed-forward shares its parameters with robot_models'
+datasheet models one for one (`JointFeedforward`, `servo_feedforward`)."""
 
 
 @runtime_checkable
@@ -162,6 +165,127 @@ class _ZeroFeedforward:
 
 
 ZERO_FEEDFORWARD = _ZeroFeedforward()
+
+
+# ── one joint's feed-forward in robot_models' parameters, and the driver edge ────────────────────────────────────
+# WHY (Zach, 2026-12-11, on the pendulum feed-forward identified in the moteus board's torque: "yes that needs to be
+# updated"): a model identified in what a board believes it outputs can share no parameter with a datasheet model
+# without a kt fudge factor. Feed-forwards speak physical N·m in robot_models' names; the kt belief lives at the edge.
+
+
+@dataclass(frozen=True)
+class JointFeedforward:
+    """One joint's rigid-body feed-forward in robot_models' standard parameters, physical output-shaft N·m:
+
+        tau = inertia_kg_m2·q̈ + gravity_nm·sin(q − gravity_bottom_rad)
+              + coulomb_friction·s(q̇) + viscous_friction·q̇,    s = tanh(q̇ / coulomb_band_rad_s), sign() at band 0
+
+    The names are robot_models' (`ServoJoint.inertia_kg_m2`, `gravity_nm`, `gravity_bottom_rad`; the servo family's
+    `coulomb_friction`, `viscous_friction`), so a bound rung fills it (`from_servo_joint`). (n,) -> (n,), (N, n) ->
+    (N, n), every joint with the same terms (one-joint arms). Pure."""
+
+    inertia_kg_m2: float
+    gravity_nm: float = 0.0
+    gravity_bottom_rad: float = 0.0
+    coulomb_friction: float = 0.0
+    viscous_friction: float = 0.0
+    coulomb_band_rad_s: float = 0.0
+
+    def __call__(self, q: Any, qd: Any, qdd: Any) -> np.ndarray:
+        q = np.asarray(q, dtype=np.float64)
+        qd = np.asarray(qd, dtype=np.float64)
+        band = self.coulomb_band_rad_s
+        slip = np.tanh(qd / band) if band > 0.0 else np.sign(qd)
+        return (
+            self.gravity_nm * np.sin(q - self.gravity_bottom_rad)
+            + self.inertia_kg_m2 * np.asarray(qdd, dtype=np.float64)
+            + self.coulomb_friction * slip
+            + self.viscous_friction * qd
+        )
+
+    @classmethod
+    def from_servo_joint(cls, joint: Any, *, coulomb_band_rad_s: float = 0.0) -> JointFeedforward:
+        """From robot_models' `ServoJoint` (`IntegratedServo[rung].from_part(servo).joint_model(gravity_nm=...,
+        gravity_bottom_rad=...).joint`): its inertia and gravity, and its rung's `coulomb_friction` /
+        `viscous_friction` terms when the rung has them (0 otherwise). Duck-typed: robot_models is never imported."""
+        terms = dict(getattr(joint, "terms", {}) or {})
+        return cls(
+            inertia_kg_m2=float(joint.inertia_kg_m2),
+            gravity_nm=float(joint.gravity_nm),
+            gravity_bottom_rad=float(joint.gravity_bottom_rad),
+            coulomb_friction=float(terms.get("coulomb_friction", 0.0)),
+            viscous_friction=float(terms.get("viscous_friction", 0.0)),
+            coulomb_band_rad_s=float(coulomb_band_rad_s),
+        )
+
+
+class ServoFeedforward:
+    """`ff(q, qd, qdd) -> tau` straight from a bound robot_models servo rung, physical output N·m: the rung's
+    `joint_model(...)` inertia and gravity, plus its own resisting torque `bound.predict(q̇)` (whatever friction the
+    rung models: none at M0, Coulomb + viscous at M2, Stribeck at M3...). What driver_moteus
+    examples/plot_06_pendulum_end_to_end.py `feedforward_torque` does, as a FeedforwardModel. Pure (the rung is
+    data); robot_models is duck-typed, never imported."""
+
+    __slots__ = ("rung", "joint", "inertia_kg_m2", "_predict")
+
+    def __init__(
+        self, rung: Any, *, gravity_nm: float = 0.0, gravity_bottom_rad: float = 0.0, load_inertia_kg_m2: float = 0.0
+    ) -> None:
+        self.rung = rung
+        self.joint = rung.joint_model(gravity_nm=float(gravity_nm), gravity_bottom_rad=float(gravity_bottom_rad)).joint
+        # WHY a load inertia beside the rung's: a servo's datasheet states its own output inertia only, and
+        # `joint_model(**world)` takes the load's gravity but not its inertia; the link is a load fact like gravity
+        self.inertia_kg_m2 = float(self.joint.inertia_kg_m2) + float(load_inertia_kg_m2)
+        # WHY one float at a time: the rungs' reference model.py is stdlib (sign as (v > 0) - (v < 0)), not numpy
+        self._predict = np.vectorize(lambda v: float(np.asarray(rung.predict(float(v))).ravel()[0]), otypes=[float])
+
+    def __call__(self, q: Any, qd: Any, qdd: Any) -> np.ndarray:
+        joint = self.joint
+        q = np.asarray(q, dtype=np.float64)
+        qd = np.asarray(qd, dtype=np.float64)
+        return (
+            self.inertia_kg_m2 * np.asarray(qdd, dtype=np.float64)
+            + joint.gravity_nm * np.sin(q - joint.gravity_bottom_rad)
+            + self._predict(qd)
+        )
+
+    def __repr__(self) -> str:
+        return f"servo_feedforward({getattr(self.rung, 'key', type(self.rung).__name__)})"
+
+
+def servo_feedforward(
+    rung: Any, *, gravity_nm: float = 0.0, gravity_bottom_rad: float = 0.0, load_inertia_kg_m2: float = 0.0
+) -> ServoFeedforward:
+    """The FeedforwardModel of a bound robot_models servo rung (`IntegratedServo[key].from_part(servo)`) carrying a
+    load whose gravity is `gravity_nm`·sin(q − `gravity_bottom_rad`) and whose inertia about the axis is
+    `load_inertia_kg_m2`. Physical output N·m."""
+    return ServoFeedforward(
+        rung, gravity_nm=gravity_nm, gravity_bottom_rad=gravity_bottom_rad, load_inertia_kg_m2=load_inertia_kg_m2
+    )
+
+
+BOARD_NATIVE_FIELDS: tuple[str, ...] = ("stiffness", "damping", "max_effort")
+"""ServoCommand torque-unit fields every config here still states in the BOARD's own units (gains and caps read off
+moteus, e.g. CAN 11's as-found kp): `to_board_torque` passes them unchanged unless asked (`fields=`)."""
+
+
+def to_board_torque(command: Any, kt_scale: Any, fields: tuple[str, ...] = ("feedforward_effort",)) -> Any:
+    """The driver edge: `command`'s feed-forward in physical output N·m -> the board's own torque.
+
+    `kt_scale` is physical output N·m per board N·m (the true kt over the board's kt belief; scalar or one per joint),
+    so each of `fields` is divided by it; everything else passes unchanged. WHY only the feed-forward by default:
+    feed-forwards are physical (`FeedforwardModel`), while the gains and caps a command carries are still the board's
+    configured numbers (`BOARD_NATIVE_FIELDS`). 1.0 returns `command` itself. A board commanded in current divides
+    the result by its kt belief further down."""
+    scale = np.asarray(kt_scale, dtype=np.float64)
+    if not np.all(np.isfinite(scale)) or np.any(scale <= 0.0):
+        raise ValueError(f"kt_scale must be finite and > 0, got {kt_scale!r}")
+    if np.all(scale == 1.0):
+        return command
+    changes = {
+        name: np.asarray(value, dtype=np.float64) / scale for name in fields if (value := getattr(command, name)) is not None
+    }
+    return command.replace(**changes) if changes else command
 
 
 # ── the layout ─────────────────────────────────────────────────────────────────────────────────────────────

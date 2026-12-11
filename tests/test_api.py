@@ -358,7 +358,7 @@ def test_nominal_params_are_the_parts_derived_description_and_twin_truth_values_
     assert nominal_params() == nominal  # a new dict every call, never shared
 
 
-def test_params_feedforward_is_the_board_torque_of_one_parameter_set():
+def test_params_feedforward_is_the_physical_torque_of_one_parameter_set():
     from robot_controllers.bench.a_to_b import ParamsFeedforward, nominal_params
 
     ff = ParamsFeedforward.from_params(nominal_params())
@@ -366,7 +366,8 @@ def test_params_feedforward_is_the_board_torque_of_one_parameter_set():
     assert ff(q, np.zeros(1), np.zeros(1)) == pytest.approx([ff.gravity_nm])  # the weight at horizontal
     assert ff(np.zeros((3, 1)), np.zeros((3, 1)), np.zeros((3, 1))).shape == (3, 1)
     double = ParamsFeedforward.from_params({**nominal_params(), "can11_hinge.kt_scale": 2.0})
-    assert double(q, np.zeros(1), np.zeros(1)) == pytest.approx(ff(q, np.zeros(1), np.zeros(1)) / 2.0)
+    # kt_scale is the driver edge's belief, never a model term: the physical torque does not move
+    assert double(q, np.zeros(1), np.zeros(1)) == pytest.approx(ff(q, np.zeros(1), np.zeros(1)))
 
 
 def test_move_limits_and_the_planned_moves_stay_inside_the_joints_limits_at_every_speed():

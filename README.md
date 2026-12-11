@@ -170,7 +170,11 @@ Everything in **Core** needs numpy and robot_msgs only; **Bench** needs the `ben
 
 **Bench: the pendulum twin and the bring-up checks (`robot_controllers.bench`)**
 - `pendulum_feedforward(terms, model_error)` (`bench.pendulum`): the rig's identified model (`gravity`, `rigid_body`,
-  `rigid_body_coulomb`), wrong by `model_error`.
+  `rigid_body_coulomb`) in physical output N·m (identified in board torque × `IDENTIFIED_KT_SCALE` 1.04), wrong by
+  `model_error`.
+- `JointFeedforward`, `servo_feedforward(rung, ...)`, `to_board_torque(command, kt_scale)` (`robot_controllers.models`):
+  a feed-forward in robot_models' parameters, one filled straight from a bound robot_models servo rung, and the driver
+  edge that converts physical N·m to the board's torque.
 - `pendulum_torque_cap_nm()`, `pendulum_rated_torque_nm()`, `pendulum_hold_feedback()` (`bench.pendulum`): the cap and
   the continuous rating from the parts' datasheets; the hold's `PD(700, 17.2)`.
 - `run_pendulum_hold()` (`bench.bringup`): the hold rung; 0°, 45° and 90° held within 0.1°.
@@ -227,6 +231,9 @@ grade / layouts benches and their ledgers' inner fields, `recommend()`, the call
 | `gravity_compensation_tick` is pure | `test_gravity_compensation_tick_is_a_pure_function_from_memory_and_state_to_memory_and_command` |
 | `GravityCompensationController` stays where it is left | `test_gravity_compensation_controller_stays_where_it_is_left_and_reports_what_the_model_misses` |
 | `pendulum_feedforward` and its model error | `test_pendulum_feedforward_is_the_identified_model_and_model_error_scales_it` |
+| feed-forwards are physical N·m; the kt belief is at the driver edge | `test_the_driver_edge_tells_the_board_exactly_what_it_was_told_before` |
+| a bound robot_models rung fills the feed-forward slot | `test_a_robot_models_rung_bound_with_the_identified_parameters_is_the_pendulum_feedforward` |
+| datasheet vs identified pendulum (gravity within 10 %; full match xfail: inertia, friction) | `test_a_datasheet_feedforward_shares_the_identified_gravity_in_physical_units` |
 | the datasheet torque cap and the hold PD | `test_pendulum_torque_cap_is_the_datasheets_and_the_hold_gains_are_a_plain_pd` |
 | the hold rung: within 0.1° | `test_run_pendulum_hold_holds_0_45_and_90_degrees_within_a_tenth_of_a_degree` |
 | gravity 10 % wrong: within 0.5° | `test_run_pendulum_hold_with_gravity_10_percent_wrong_stays_within_half_a_degree` |
@@ -235,7 +242,7 @@ grade / layouts benches and their ledgers' inner fields, `recommend()`, the call
 | `write_bringup_ledger` writes a green `bringup-1` | `test_write_bringup_ledger_writes_a_bringup_1_document_with_every_check_green` |
 | `robot-controllers bringup` exits 0 | `test_robot_controllers_bringup_command_rewrites_the_ledger_and_exits_zero` |
 | nominal and truth parameter sets | `test_nominal_params_are_the_parts_derived_description_and_twin_truth_values_the_hidden_plant` |
-| `ParamsFeedforward` is board torque | `test_params_feedforward_is_the_board_torque_of_one_parameter_set` |
+| `ParamsFeedforward` is physical torque (kt_scale is the edge's) | `test_params_feedforward_is_the_physical_torque_of_one_parameter_set` |
 | moves inside the joint's limits at every speed | `test_move_limits_and_the_planned_moves_stay_inside_the_joints_limits_at_every_speed` |
 | a real sim2real record, read back; stale refused | `test_calibrated_params_read_a_real_sim2real_record_back_and_refuse_a_stale_one` |
 | calibrated accurate at every speed, nominal fails at 100 % | `test_run_a_to_b_calibrated_is_accurate_at_every_speed_and_nominal_fails_at_the_top_speed` |
